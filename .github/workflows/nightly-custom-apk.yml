@@ -113,7 +113,7 @@ jobs:
             echo "::error::ANDROID_KEYSTORE_BASE64 secret is missing!"
             exit 1
           fi
-          printf '%s' "${KEYSTORE_B64}" | base64 -d > "${RUNNER_TEMP}/release.jks"
+          printf '%s' "${KEYSTORE_B64}" | tr -d '[:space:]' | base64 -d > "${RUNNER_TEMP}/release.jks"
           chmod 600 "${RUNNER_TEMP}/release.jks"
 
       - name: Build, Patch, Align & Sign Custom APK
