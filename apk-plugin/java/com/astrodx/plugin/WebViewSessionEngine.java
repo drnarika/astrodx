@@ -1,7 +1,6 @@
 package com.astrodx.plugin;
 
 import android.app.Activity;
-import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
@@ -14,8 +13,6 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.Window;
-import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
@@ -73,7 +70,8 @@ public final class WebViewSessionEngine {
     private static final Map<String, OriginSession> SESSIONS = new ConcurrentHashMap<>();
     private static final Map<String, PendingFetch> PENDING = new ConcurrentHashMap<>();
 
-    private static volatile Dialog sVerifyDialog;
+    private static volatile ImmersiveUiHelper.OverlayHandle sVerifyOverlay;
+    private static volatile View sVerifyRoot;
     private static volatile FrameLayout sDialogWebSlot;
     private static volatile TextView sDialogTitle;
     private static volatile ProgressBar sDialogProgress;
@@ -452,7 +450,17 @@ public final class WebViewSessionEngine {
                     }
                     is.close();
                 }
-                return new FetchResult(code, ct, baos.toByteArray(), null, false);
+                byte[] bodyBytes = baos.toByteArray();
+                // Also detect HTTP 200 Cloudflare HTML interstitials so HTML is never saved as maidata.txt / track.mp3
+                if (code == 200 && ct != null && ct.toLowerCase(java.util.Locale.ROOT).contains("text/html")
+                        && bodyBytes.length < 300000) {
+                    String head = new String(bodyBytes, 0, Math.min(bodyBytes.length, 4096), StandardCharsets.UTF_8);
+                    if (head.contains("Just a moment") || head.contains("cf-turnstile")
+                            || head.contains("challenge-platform")) {
+                        return new FetchResult(403, ct, null, "Cloudflare HTML challenge", true);
+                    }
+                }
+                return new FetchResult(code, ct, bodyBytes, null, false);
             }
             return new FetchResult(502, "", null, "Too many redirects", false);
         } catch (Throwable t) {
@@ -481,8 +489,8 @@ public final class WebViewSessionEngine {
                         sess.webView.reload();
                     }
 
-                    if (sVerifyDialog == null || sVerifyDialog.getOwnerActivity() != act) {
-                        buildVerifyDialog(act);
+                    if (sVerifyRoot == null || sVerifyRoot.getContext() != act) {
+                        buildVerifyOverlayView(act);
                     }
                     sDialogOriginKey = originKey;
                     if (sDialogTitle != null) {
@@ -499,8 +507,14 @@ public final class WebViewSessionEngine {
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                     sDialogWebSlot.addView(wv);
 
-                    if (!sVerifyDialog.isShowing()) {
-                        ImmersiveUiHelper.showImmersive(sVerifyDialog, true);
+                    if (sVerifyOverlay == null || !sVerifyOverlay.isShowing()) {
+                        sVerifyOverlay = ImmersiveUiHelper.showOverlay(act, sVerifyRoot, true, new Runnable() {
+                            @Override
+                            public void run() {
+                                CookieManager.getInstance().flush();
+                                if (sDialogWebSlot != null) sDialogWebSlot.removeAllViews();
+                            }
+                        });
                     }
                     wv.onResume();
                     wv.requestFocus();
@@ -539,16 +553,7 @@ public final class WebViewSessionEngine {
         return b;
     }
 
-    private static void buildVerifyDialog(final Activity act) {
-        Dialog dlg = new Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
-        dlg.setOwnerActivity(act);
-        dlg.setCancelable(true);
-        ImmersiveUiHelper.prepareImmersiveWindow(dlg);
-        Window w = dlg.getWindow();
-        if (w != null) {
-            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        }
-
+    private static void buildVerifyOverlayView(final Activity act) {
         LinearLayout root = new LinearLayout(act);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#0D111A"));
@@ -582,8 +587,7 @@ public final class WebViewSessionEngine {
             @Override
             public void onClick(View v) {
                 CookieManager.getInstance().flush();
-                if (sDialogWebSlot != null) sDialogWebSlot.removeAllViews();
-                if (sVerifyDialog != null) sVerifyDialog.dismiss();
+                if (sVerifyOverlay != null) sVerifyOverlay.dismiss();
                 showToast("✓ 会话已就绪，请在原版空间 UI 中浏览/搜索曲目");
             }
         }));
@@ -600,8 +604,7 @@ public final class WebViewSessionEngine {
         root.addView(slot);
         sDialogWebSlot = slot;
 
-        dlg.setContentView(root);
-        sVerifyDialog = dlg;
+        sVerifyRoot = root;
     }
 
     private static WebView createOriginWebView(Activity act, final OriginSession sess) {

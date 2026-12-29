@@ -1038,18 +1038,152 @@ public final class LocalSpaceServer {
         }
     }
 
-    private static byte[] cleanMaidataBytes(byte[] raw) {
-        String mai = new String(raw, StandardCharsets.UTF_8);
-        if (mai.startsWith("\uFEFF")) mai = mai.substring(1);
-        return mai.getBytes(StandardCharsets.UTF_8);
+    private static String decodeMaidataText(byte[] raw) {
+        if (raw == null || raw.length == 0) return "";
+        if (raw.length >= 2) {
+            int b0 = raw[0] & 0xFF;
+            int b1 = raw[1] & 0xFF;
+            if (b0 == 0xFF && b1 == 0xFE) {
+                return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
+            }
+            if (b0 == 0xFE && b1 == 0xFF) {
+                return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16BE);
+            }
+        }
+        String s = new String(raw, StandardCharsets.UTF_8);
+        if (s.startsWith("\uFEFF")) s = s.substring(1);
+        return s;
+    }
+
+    private static boolean looksLikeHtmlOrError(byte[] raw) {
+        if (raw == null || raw.length == 0) return true;
+        int n = Math.min(raw.length, 512);
+        String head = new String(raw, 0, n, StandardCharsets.UTF_8).trim().toLowerCase(Locale.ROOT);
+        return head.startsWith("<!doctype html") || head.startsWith("<html")
+                || head.contains("<title>just a moment") || head.contains("cf-turnstile")
+                || head.contains("challenge-platform");
+    }
+
+    private static boolean isValidMaidataBytes(byte[] raw) {
+        if (raw == null || raw.length < 16 || looksLikeHtmlOrError(raw)) return false;
+        String txt = decodeMaidataText(raw).toLowerCase(Locale.ROOT);
+        return txt.contains("&inote_");
+    }
+
+    private static String sanitizeSimaiNoteLine(String line) {
+        if (line == null || line.isEmpty()) return "";
+        // 1. Strip MajdataEdit inline bookmark/comments starting with "||" (e.g. "\t\t||这是一个标记|")
+        //    AstroDX's strict SimaiSharp.SimaiDeserializer throws UndefinedNotationException on "||"!
+        int cmt = line.indexOf("||");
+        if (cmt >= 0) {
+            line = line.substring(0, cmt);
+        }
+        // 2. Strip MajdataPlay hi-speed tags like "<HS*1.5>" or "<HS*0.5>" unsupported by SimaiSharp
+        if (line.indexOf("<HS") >= 0 || line.indexOf("<hs") >= 0) {
+            line = line.replaceAll("(?i)<HS\\*[^>]*>", "");
+        }
+        // 3. Strip tabs/control chars/zero-width chars (AstroDX SimaiSharp throws UndefinedNotationException on '\t'!)
+        //    and normalize accidental fullwidth punctuation inside note blocks.
+        if (line.length() > 0) {
+            StringBuilder sb = new StringBuilder(line.length());
+            for (int i = 0; i < line.length(); i++) {
+                char c = line.charAt(i);
+                if (c < 0x20 || c == '\u007F' || c == '\uFEFF' || c == '\u200B' || c == '\u200C' || c == '\u200D') {
+                    continue; // drop '\t', CR, control & zero-width chars
+                }
+                if (c == '\u00A0' || c == '\u3000') {
+                    sb.append(' ');
+                    continue;
+                }
+                switch (c) {
+                    case '，': sb.append(','); break;
+                    case '（': sb.append('('); break;
+                    case '）': sb.append(')'); break;
+                    case '｛': sb.append('{'); break;
+                    case '｝': sb.append('}'); break;
+                    case '［': sb.append('['); break;
+                    case '］': sb.append(']'); break;
+                    case '：': sb.append(':'); break;
+                    case '／': sb.append('/'); break;
+                    default: sb.append(c); break;
+                }
+            }
+            line = sb.toString().trim();
+        }
+        return line;
+    }
+
+    /**
+     * Cleans MajdataEdit/MajdataPlay syntax extensions so AstroDX's strict SimaiSharp parser loads
+     * every chart cleanly without UndefinedNotationException or LevelTitleMissingError.
+     */
+    private static byte[] cleanMaidataBytes(byte[] raw, ChartEntry fallbackMeta) {
+        String mai = decodeMaidataText(raw).replace("\r\n", "\n").replace("\r", "\n");
+        String[] lines = mai.split("\n", -1);
+        boolean hasTitle = false;
+        boolean hasArtist = false;
+        boolean inNoteBlock = false;
+        StringBuilder out = new StringBuilder(mai.length() + 128);
+
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            String trimmed = line.trim();
+            if (trimmed.startsWith("&")) {
+                String lower = trimmed.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("&title=") && trimmed.length() > 7) {
+                    hasTitle = true;
+                } else if (lower.startsWith("&artist=") && trimmed.length() > 8) {
+                    hasArtist = true;
+                }
+                if (lower.startsWith("&inote_")) {
+                    inNoteBlock = true;
+                    int eq = line.indexOf('=');
+                    if (eq >= 0) {
+                        String keyPart = line.substring(0, eq + 1);
+                        String valPart = sanitizeSimaiNoteLine(line.substring(eq + 1));
+                        line = keyPart + valPart;
+                    }
+                } else {
+                    inNoteBlock = false;
+                }
+            } else if (inNoteBlock) {
+                line = sanitizeSimaiNoteLine(line);
+            }
+            if (i > 0) out.append('\n');
+            out.append(line);
+        }
+
+        StringBuilder prefix = new StringBuilder();
+        if (!hasTitle && fallbackMeta != null && fallbackMeta.title != null && !fallbackMeta.title.trim().isEmpty()) {
+            prefix.append("&title=").append(fallbackMeta.title.replace("\r", "").replace("\n", " ").trim()).append('\n');
+        }
+        if (!hasArtist && fallbackMeta != null && fallbackMeta.artist != null && !fallbackMeta.artist.trim().isEmpty()) {
+            prefix.append("&artist=").append(fallbackMeta.artist.replace("\r", "").replace("\n", " ").trim()).append('\n');
+        }
+        String finalTxt = prefix.length() > 0 ? (prefix.toString() + out.toString()) : out.toString();
+        return finalTxt.getBytes(StandardCharsets.UTF_8);
     }
 
     private static String detectTrackExt(byte[] trackBytes) {
         if (trackBytes != null && trackBytes.length >= 4) {
-            if (trackBytes[0] == 'O' && trackBytes[1] == 'g' && trackBytes[2] == 'g' && trackBytes[3] == 'S') return ".ogg";
+            if (trackBytes[0] == 'O' && trackBytes[1] == 'g' && trackBytes[2] == 'g' && trackBytes[3] == 'S') {
+                // Distinguish .opus inside Ogg container if OpusHead is present in first 64 bytes
+                int scanLen = Math.min(trackBytes.length, 64);
+                String h = new String(trackBytes, 0, scanLen, StandardCharsets.ISO_8859_1);
+                if (h.contains("OpusHead")) return ".opus";
+                return ".ogg";
+            }
             if (trackBytes[0] == 'R' && trackBytes[1] == 'I' && trackBytes[2] == 'F' && trackBytes[3] == 'F') return ".wav";
+            if (trackBytes[0] == 'f' && trackBytes[1] == 'L' && trackBytes[2] == 'a' && trackBytes[3] == 'C') return ".flac";
         }
         return ".mp3";
+    }
+
+    private static boolean isValidAudioBytes(byte[] trackBytes) {
+        if (trackBytes == null || trackBytes.length < 1024 || looksLikeHtmlOrError(trackBytes)) return false;
+        // Reject plain JSON error bodies accidentally returned as HTTP 200
+        if (trackBytes[0] == '{' || trackBytes[0] == '[') return false;
+        return true;
     }
 
     private static String fmtSpeed(double bps) {
@@ -1111,15 +1245,15 @@ public final class LocalSpaceServer {
                 WebViewSessionEngine.FetchResult chartRes = WebViewSessionEngine.fetchBinaryWithProgress(
                         WebViewSessionEngine.ORIGIN_MAJDATA, base + "/chart", 25, true,
                         makeRangeProgress(cb, 5, 16, "正在下载 Majdata 谱面"));
-                if (chartRes.challengeDetected || chartRes.status != 200 || chartRes.body.length == 0) return false;
-                writeFileBytes(new File(destDir, "maidata.txt"), cleanMaidataBytes(chartRes.body));
+                if (chartRes.challengeDetected || chartRes.status != 200 || !isValidMaidataBytes(chartRes.body)) return false;
+                writeFileBytes(new File(destDir, "maidata.txt"), cleanMaidataBytes(chartRes.body, e));
 
                 int trackEnd = withVideo ? 60 : 80;
                 if (cb != null) cb.onProgress(18, "正在连接音频服务器 (track)...");
                 WebViewSessionEngine.FetchResult trackRes = WebViewSessionEngine.fetchBinaryWithProgress(
                         WebViewSessionEngine.ORIGIN_MAJDATA, base + "/track", 90, false,
                         makeRangeProgress(cb, 18, trackEnd, "正在下载 Majdata 音频"));
-                if (trackRes.status != 200 || trackRes.body.length == 0) return false;
+                if (trackRes.status != 200 || !isValidAudioBytes(trackRes.body)) return false;
                 writeFileBytes(new File(destDir, "track" + detectTrackExt(trackRes.body)), trackRes.body);
 
                 if (cb != null) cb.onProgress(trackEnd + 2, "正在下载高清曲绘 (bg)...");
@@ -1195,10 +1329,10 @@ public final class LocalSpaceServer {
                 if (coverBytes == null) {
                     coverBytes = fetchCoverBytes(e, true);
                 }
-                if (maidataBytes == null || maidataBytes.length == 0 || trackBytes == null || trackBytes.length == 0) {
+                if (!isValidMaidataBytes(maidataBytes) || !isValidAudioBytes(trackBytes)) {
                     return false;
                 }
-                writeFileBytes(new File(destDir, "maidata.txt"), cleanMaidataBytes(maidataBytes));
+                writeFileBytes(new File(destDir, "maidata.txt"), cleanMaidataBytes(maidataBytes, e));
                 writeFileBytes(new File(destDir, "track" + detectTrackExt(trackBytes)), trackBytes);
                 if (coverBytes != null && coverBytes.length > 0) {
                     String covExt = detectImageMime(coverBytes).equals("image/png") ? ".png" : ".jpg";
@@ -1246,7 +1380,15 @@ public final class LocalSpaceServer {
                         }
                     }
                 }
-                return new File(destDir, "maidata.txt").isFile();
+                File adxcMai = new File(destDir, "maidata.txt");
+                if (adxcMai.isFile()) {
+                    byte[] rawMai = readAllBytes(adxcMai);
+                    if (isValidMaidataBytes(rawMai)) {
+                        writeFileBytes(adxcMai, cleanMaidataBytes(rawMai, e));
+                        return true;
+                    }
+                }
+                return false;
             }
         } catch (Throwable t) {
             Log.e(TAG, "downloadChartFilesToDir error", t);
@@ -1418,7 +1560,7 @@ public final class LocalSpaceServer {
             throws IOException {
         ChartEntry e = CHART_CACHE.get(levelId);
         String folder = (e != null) ? buildCleanFolderName(e) : String.valueOf(levelId);
-        byte[] finalMai = cleanMaidataBytes(maidataBytes);
+        byte[] finalMai = cleanMaidataBytes(maidataBytes, e);
 
         String trackExt = detectTrackExt(trackBytes);
         String covExt = detectImageMime(coverBytes).equals("image/png") ? ".png" : ".jpg";

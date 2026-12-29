@@ -61,6 +61,10 @@ public final class SpacePluginBridge {
 
     public static native void nativeDeleteLevel(String folderName);
 
+    public static native boolean nativeIsLevelIndexed(String folderName);
+
+    public static native void nativeJumpToLevel(String folderName, String collectionName);
+
     public static native float[] nativeGetCurrentOffsets();
 
     public static native void nativeApplyOffsets(float musicOffsetSec, float judgementOffsetSec);

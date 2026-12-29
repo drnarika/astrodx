@@ -1,7 +1,6 @@
 package com.astrodx.plugin;
 
 import android.app.Activity;
-import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -21,7 +20,6 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.Window;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -56,7 +54,7 @@ public final class OffsetCalibrationDialog {
     private static final int TARGET_TAPS = 14;
 
     private static volatile View sSettingsFloatingBtn;
-    private static volatile Dialog sDialog;
+    private static volatile ImmersiveUiHelper.OverlayHandle sOverlay;
 
     /**
      * Shows or hides a clean unobtrusive "⏱ 延迟校准向导" pill button ONLY while SettingsScreen is active.
@@ -67,7 +65,8 @@ public final class OffsetCalibrationDialog {
             public void run() {
                 Activity act = WebViewSessionEngine.getUnityActivity();
                 if (act == null || act.isFinishing()) return;
-                ViewGroup decor = (ViewGroup) act.getWindow().getDecorView();
+                ViewGroup content = act.findViewById(android.R.id.content);
+                if (content == null) content = (ViewGroup) act.getWindow().getDecorView();
                 if (visible) {
                     if (sSettingsFloatingBtn == null || sSettingsFloatingBtn.getParent() == null) {
                         Button btn = new Button(act);
@@ -95,16 +94,17 @@ public final class OffsetCalibrationDialog {
                                 showWizard(curMusicMs, curJudgeMs);
                             }
                         });
-                        int[] safe = ImmersiveUiHelper.getSafeInsetsPx(decor);
+                        int[] safe = ImmersiveUiHelper.getSafeInsetsPx(act.getWindow().getDecorView());
                         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                         lp.gravity = Gravity.BOTTOM | Gravity.START;
                         lp.leftMargin = dp(act, 22) + safe[0];
                         lp.bottomMargin = dp(act, 48) + safe[3];
-                        decor.addView(btn, lp);
+                        content.addView(btn, lp);
                         sSettingsFloatingBtn = btn;
                     }
                     sSettingsFloatingBtn.setVisibility(View.VISIBLE);
+                    sSettingsFloatingBtn.bringToFront();
                 } else {
                     if (sSettingsFloatingBtn != null) {
                         sSettingsFloatingBtn.setVisibility(View.GONE);
@@ -120,15 +120,12 @@ public final class OffsetCalibrationDialog {
             public void run() {
                 Activity act = WebViewSessionEngine.getUnityActivity();
                 if (act == null || act.isFinishing()) return;
-                if (sDialog != null && sDialog.isShowing()) {
-                    try {
-                        sDialog.dismiss();
-                    } catch (Throwable ignored) {
-                    }
+                if (sOverlay != null && sOverlay.isShowing()) {
+                    sOverlay.dismiss();
                 }
                 WizardController ctrl = new WizardController(act, initialMusicMs, initialJudgeMs);
-                sDialog = ctrl.dialog;
                 ctrl.start();
+                sOverlay = ctrl.overlay;
             }
         });
     }
@@ -193,7 +190,8 @@ public final class OffsetCalibrationDialog {
 
     private static final class WizardController implements Choreographer.FrameCallback {
         final Activity act;
-        final Dialog dialog;
+        final LinearLayout rootView;
+        ImmersiveUiHelper.OverlayHandle overlay;
 
         // 0 = Audio Offset, 1 = Visual Offset, 2 = Sync Verify & Apply
         int step = 0;
@@ -229,15 +227,11 @@ public final class OffsetCalibrationDialog {
             this.audioOffsetMs = initAudioMs;
             this.visualOffsetMs = initVisualMs;
 
-            dialog = new Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
-            dialog.setOwnerActivity(act);
-            dialog.setCancelable(true);
-            ImmersiveUiHelper.prepareImmersiveWindow(dialog);
-
             LinearLayout root = new LinearLayout(act);
             root.setOrientation(LinearLayout.VERTICAL);
             root.setBackgroundColor(Color.parseColor("#0B101B"));
             ImmersiveUiHelper.applySafeAreaPadding(root, 16, 12, 16, 20);
+            this.rootView = root;
 
             // --- TOP HEADER ---
             LinearLayout top = new LinearLayout(act);
@@ -377,15 +371,6 @@ public final class OffsetCalibrationDialog {
             bottom.addView(resetBtn);
             bottom.addView(nextOrApplyBtn);
             root.addView(bottom);
-
-            dialog.setContentView(root);
-            dialog.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
-                @Override
-                public void onDismiss(android.content.DialogInterface d) {
-                    stopEngine();
-                }
-            });
-
             switchStep(0);
         }
 
@@ -415,14 +400,18 @@ public final class OffsetCalibrationDialog {
             visualStartNano = System.nanoTime();
             startAudioMetronome();
             Choreographer.getInstance().postFrameCallback(this);
-            ImmersiveUiHelper.showImmersive(dialog, false);
+            overlay = ImmersiveUiHelper.showOverlay(act, rootView, true, new Runnable() {
+                @Override
+                public void run() {
+                    stopEngine();
+                }
+            });
         }
 
         void stopAndDismiss() {
             stopEngine();
-            try {
-                dialog.dismiss();
-            } catch (Throwable ignored) {
+            if (overlay != null) {
+                overlay.dismiss();
             }
         }
 

@@ -110,9 +110,16 @@ void* g_cls_level_snapshot = nullptr;
 void* g_cls_data_library = nullptr;
 void* g_cls_level = nullptr;
 void* g_cls_playlist = nullptr;
+void* g_cls_home_screen = nullptr;
+void* g_cls_lvl_select_screen = nullptr;
+void* g_cls_navigation = nullptr;
 void* g_fld_dl_levels_dir = nullptr;
 void* g_mi_level_from_rel = nullptr;
 void* g_mi_level_update = nullptr;
+void* g_mi_level_get_diffs = nullptr;
+void* g_mi_home_on_song_select = nullptr;
+void* g_mi_lvl_select_select = nullptr;
+void* g_mi_nav_pop = nullptr;
 void* g_mi_settings_get_default = nullptr;
 void* g_mi_settings_get_cred = nullptr;
 void* g_mi_settings_get_judgement = nullptr;
@@ -194,9 +201,18 @@ struct OffsetJob {
     float music_offset_sec;
     float judge_offset_sec;
 };
+struct JumpJob {
+    std::string folder_name;
+    std::string collection_name;
+    int stage = 0;         // 0=pop space + push songselect, 1=wait for LevelSelectionScreen & Select(diff)
+    int wait_frames = 0;
+};
 std::mutex g_job_mu;
 std::vector<PlaylistAttachJob> g_playlist_jobs;
 std::vector<OffsetJob> g_offset_jobs;
+std::vector<JumpJob> g_jump_jobs;
+JumpJob g_active_jump;
+bool g_has_active_jump = false;
 
 // Original trampolines (preserve all 4 pointer registers including hidden IL2CPP MethodInfo*!)
 using fn_il2cpp_4 = void (*)(void*, void*, void*, void*);
@@ -268,15 +284,21 @@ int64_t NowMs() {
 }
 
 // --- IL2CPP Helpers ---
-void* Invoke(void* mi, void* thiz, void** args = nullptr) {
+void* InvokeCheckExc(void* mi, void* thiz, void** args, bool* out_had_exc) {
+    if (out_had_exc) *out_had_exc = false;
     if (!mi) return nullptr;
     void* exc = nullptr;
     void* ret = g_il2cpp.runtime_invoke(mi, thiz, args, &exc);
     if (exc) {
+        if (out_had_exc) *out_had_exc = true;
         LOGW("il2cpp_runtime_invoke managed exception @ %p", exc);
         return nullptr;
     }
     return ret;
+}
+
+void* Invoke(void* mi, void* thiz, void** args = nullptr) {
+    return InvokeCheckExc(mi, thiz, args, nullptr);
 }
 
 std::string ReadIl2CppString(void* str_obj) {
@@ -740,6 +762,72 @@ std::string GetDataLibraryLevelsDir() {
     return ReadIl2CppString(str_obj);
 }
 
+void* FindLevelInMetadata(void* lib, const std::string& folder_name) {
+    if (!lib || folder_name.empty() || !g_mi_dl_get_level_metadata || !g_il2cpp.object_get_class) return nullptr;
+    void* meta = Invoke(g_mi_dl_get_level_metadata, lib, nullptr);
+    if (!meta) return nullptr;
+    void* mcls = g_il2cpp.object_get_class(meta);
+    void* mi_contains = mcls ? g_il2cpp.class_get_method(mcls, "ContainsKey", 1) : nullptr;
+    void* mi_get_item = mcls ? g_il2cpp.class_get_method(mcls, "get_Item", 1) : nullptr;
+    if (!mi_contains || !mi_get_item) return nullptr;
+    void* k = g_il2cpp.string_new(folder_name.c_str());
+    void* args[1] = {k};
+    void* cbox = Invoke(mi_contains, meta, args);
+    if (!cbox || *(reinterpret_cast<uint8_t*>(cbox) + 16) == 0) return nullptr;
+    return Invoke(mi_get_item, meta, args);
+}
+
+// Inspects Level.Difficulties (List<Difficulty> or Difficulty[]) -> returns count & highest non-null Difficulty*
+int32_t InspectLevelDifficulties(void* lvl, void** out_best_diff) {
+    if (out_best_diff) *out_best_diff = nullptr;
+    if (!lvl || !g_mi_level_get_diffs || !g_il2cpp.object_get_class) return 0;
+    void* diffs = Invoke(g_mi_level_get_diffs, lvl, nullptr);
+    if (!diffs) return 0;
+    void* dcls = g_il2cpp.object_get_class(diffs);
+    void* mi_count = dcls ? g_il2cpp.class_get_method(dcls, "get_Count", 0) : nullptr;
+    void* mi_get_item = dcls ? g_il2cpp.class_get_method(dcls, "get_Item", 1) : nullptr;
+    int32_t valid_cnt = 0;
+    void* best = nullptr;
+    if (mi_count && mi_get_item) {
+        void* cbox = Invoke(mi_count, diffs, nullptr);
+        int32_t cnt = 0;
+        if (cbox) std::memcpy(&cnt, reinterpret_cast<uint8_t*>(cbox) + 16, sizeof(cnt));
+        for (int32_t i = 0; i < cnt; ++i) {
+            int32_t idx = i;
+            void* args[1] = {&idx};
+            void* d = Invoke(mi_get_item, diffs, args);
+            if (d) {
+                ++valid_cnt;
+                best = d;
+            }
+        }
+    } else {
+        // Fallback: IL2CPP managed array (length @ +24, elements @ +32)
+        uint32_t len = 0;
+        std::memcpy(&len, reinterpret_cast<uint8_t*>(diffs) + 24, sizeof(len));
+        if (len > 0 && len <= 16) {
+            auto** items = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(diffs) + 32);
+            for (uint32_t i = 0; i < len; ++i) {
+                if (items[i]) {
+                    ++valid_cnt;
+                    best = items[i];
+                }
+            }
+        }
+    }
+    if (out_best_diff) *out_best_diff = best;
+    return valid_cnt;
+}
+
+bool IsLevelIndexedWithDifficulties(const std::string& folder_name) {
+    if (!g_mi_dl_get_instance || folder_name.empty()) return false;
+    void* lib = Invoke(g_mi_dl_get_instance, nullptr, nullptr);
+    if (!lib) return false;
+    void* lvl = FindLevelInMetadata(lib, folder_name);
+    if (!lvl) return false;
+    return InspectLevelDifficulties(lvl, nullptr) > 0;
+}
+
 std::string InstallChartToCollectionSync(
         const std::string& level_dir_path,
         const std::string& folder_name,
@@ -777,39 +865,46 @@ std::string InstallChartToCollectionSync(
     void* iargs[2] = {path_str, &use_folder_name};
     Invoke(g_mi_dl_install_level, lib, iargs);
 
-    // 2. Verify LevelMetadata actually indexed folder_name; if InstallLevel returned an error object,
-    // register Level::FromRelativePath(folder_name) + Level::Update() directly!
+    // 2. Verify LevelMetadata actually indexed folder_name WITH >=1 valid Difficulty!
+    // Never silently insert a broken 0-difficulty level if SimaiSharp threw UndefinedNotationException!
     bool indexed = false;
-    if (g_mi_dl_get_level_metadata && g_il2cpp.object_get_class) {
+    int32_t diff_cnt = 0;
+    bool parse_exc = false;
+    if (void* existing = FindLevelInMetadata(lib, folder_name)) {
+        diff_cnt = InspectLevelDifficulties(existing, nullptr);
+        indexed = (diff_cnt > 0);
+    }
+
+    if (!indexed && g_mi_dl_get_level_metadata && g_mi_level_from_rel && g_mi_level_update && g_il2cpp.object_get_class) {
         void* meta = Invoke(g_mi_dl_get_level_metadata, lib, nullptr);
-        if (meta) {
-            void* mcls = g_il2cpp.object_get_class(meta);
-            void* mi_contains = mcls ? g_il2cpp.class_get_method(mcls, "ContainsKey", 1) : nullptr;
-            void* mi_set_item = mcls ? g_il2cpp.class_get_method(mcls, "set_Item", 2) : nullptr;
+        void* mcls = meta ? g_il2cpp.object_get_class(meta) : nullptr;
+        void* mi_set_item = mcls ? g_il2cpp.class_get_method(mcls, "set_Item", 2) : nullptr;
+        void* mi_rem = mcls ? g_il2cpp.class_get_method(mcls, "Remove", 1) : nullptr;
+        if (meta && mi_set_item) {
+            LOGW("InstallLevel did not produce valid indexed level for '%s' (diffs=%d); retrying Level::FromRelativePath + Update...",
+                 folder_name.c_str(), diff_cnt);
             void* k = g_il2cpp.string_new(folder_name.c_str());
-            if (mi_contains) {
-                void* cargs[1] = {k};
-                void* cbox = Invoke(mi_contains, meta, cargs);
-                if (cbox && *(reinterpret_cast<uint8_t*>(cbox) + 16) != 0) indexed = true;
-            }
-            if (!indexed && g_mi_level_from_rel && g_mi_level_update && mi_set_item) {
-                LOGW("InstallLevel did not index '%s'; applying direct Level::FromRelativePath + Update fallback!",
-                     folder_name.c_str());
-                void* fargs[1] = {k};
-                void* lvl = Invoke(g_mi_level_from_rel, nullptr, fargs);
-                if (lvl) {
-                    Invoke(g_mi_level_update, lvl, nullptr);
+            void* fargs[1] = {k};
+            void* lvl = Invoke(g_mi_level_from_rel, nullptr, fargs);
+            if (lvl) {
+                InvokeCheckExc(g_mi_level_update, lvl, nullptr, &parse_exc);
+                diff_cnt = InspectLevelDifficulties(lvl, nullptr);
+                if (!parse_exc && diff_cnt > 0) {
                     void* sargs[2] = {k, lvl};
                     Invoke(mi_set_item, meta, sargs);
                     indexed = true;
+                } else if (mi_rem) {
+                    // Clean up broken 0-diff entry so collections never point to an invisible ghost chart
+                    void* rargs[1] = {k};
+                    Invoke(mi_rem, meta, rargs);
                 }
             }
         }
     }
-    LOGI("InstallChartToCollectionSync('%s') -> folder='%s' indexed=%d",
-         level_dir_path.c_str(), folder_name.c_str(), indexed ? 1 : 0);
+    LOGI("InstallChartToCollectionSync('%s') -> folder='%s' indexed=%d diffs=%d exc=%d",
+         level_dir_path.c_str(), folder_name.c_str(), indexed ? 1 : 0, diff_cnt, parse_exc ? 1 : 0);
 
-    // 3. Attach to per-source Collection safely on Unity Main Thread (avoids firing SongSelect UI events off-thread)
+    // 3. Attach to per-source Collection safely on Unity Main Thread (only when valid & indexed!)
     if (indexed && !collection_name.empty()) {
         std::lock_guard<std::mutex> lk(g_job_mu);
         g_playlist_jobs.push_back(PlaylistAttachJob{folder_name, collection_name});
@@ -818,7 +913,9 @@ std::string InstallChartToCollectionSync(
     // 4. Persist DataLibrary cache & flag Unity main thread to refresh SongSelect groupings!
     if (g_mi_dl_save) Invoke(g_mi_dl_save, lib, nullptr);
     g_need_refresh_groupings.store(true);
-    return indexed ? std::string{} : std::string("谱面目录写入成功但索引失败，请点击曲库左上角刷新重试");
+    if (indexed) return {};
+    if (parse_exc) return "谱面语法解析失败（包含 AstroDX 暂不支持的 Majdata 扩展记号）";
+    return "谱面已下载但未解析出有效难度，请检查谱面内容或点击刷新重试";
 }
 
 void AttachToPlaylistMainThread(const PlaylistAttachJob& job) {
@@ -862,13 +959,115 @@ void AttachToPlaylistMainThread(const PlaylistAttachJob& job) {
     RefreshSongSelectGroupings();
 }
 
+void* FindAnyObjectByClass(void* klass) {
+    if (!klass || !g_mi_find_objs || !g_il2cpp.class_get_type || !g_il2cpp.type_get_object) return nullptr;
+    void* sys_type = g_il2cpp.type_get_object(g_il2cpp.class_get_type(klass));
+    void* fargs[1] = {sys_type};
+    void* arr = Invoke(g_mi_find_objs, nullptr, fargs);
+    if (!arr) return nullptr;
+    uint32_t len = 0;
+    std::memcpy(&len, reinterpret_cast<uint8_t*>(arr) + 24, sizeof(len));
+    if (len == 0) return nullptr;
+    return *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(arr) + 32);
+}
+
+void StepJumpJobMainThread() {
+    if (!g_has_active_jump) return;
+    if (!g_mi_dl_get_instance) {
+        g_has_active_jump = false;
+        return;
+    }
+    void* lib = Invoke(g_mi_dl_get_instance, nullptr, nullptr);
+    void* lvl = lib ? FindLevelInMetadata(lib, g_active_jump.folder_name) : nullptr;
+    void* best_diff = nullptr;
+    int32_t dcnt = lvl ? InspectLevelDifficulties(lvl, &best_diff) : 0;
+    if (!best_diff || dcnt == 0) {
+        LOGW("JumpToLevel: level '%s' not indexed with valid difficulties!", g_active_jump.folder_name.c_str());
+        CallJavaStaticStr(g_mid_show_toast, "未能跳转到曲目：该谱面尚未入库");
+        g_has_active_jump = false;
+        return;
+    }
+
+    // Stage 0: Pop LevelDiscovery / PlaylistDiscovery ONCE (never pop in a tight loop while tween is active!)
+    if (g_active_jump.stage == 0) {
+        RefreshSongSelectGroupings();
+        void* nav = FindAnyObjectByClass(g_cls_navigation);
+        bool in_sub = (FindActiveScreenByClass(g_cls_lvl_disc) != nullptr)
+                || (FindActiveScreenByClass(g_cls_pl_disc) != nullptr);
+        if (in_sub && nav && g_mi_nav_pop) {
+            Invoke(g_mi_nav_pop, nav, nullptr);
+            LOGI("JumpToLevel('%s'): popped Space discovery screen...", g_active_jump.folder_name.c_str());
+        }
+        g_active_jump.stage = 1;
+        g_active_jump.wait_frames = 0;
+        return;
+    }
+
+    // Stage 1: Wait for discovery pop tween, then pop SpaceScreen ONCE (never pop HomeScreen!)
+    if (g_active_jump.stage == 1) {
+        if (++g_active_jump.wait_frames < 18) return;
+        void* nav = FindAnyObjectByClass(g_cls_navigation);
+        if (FindActiveScreenByClass(g_cls_space_screen) != nullptr && nav && g_mi_nav_pop) {
+            Invoke(g_mi_nav_pop, nav, nullptr);
+            LOGI("JumpToLevel('%s'): popped SpaceScreen...", g_active_jump.folder_name.c_str());
+        }
+        g_active_jump.stage = 2;
+        g_active_jump.wait_frames = 0;
+        return;
+    }
+
+    // Stage 2: Wait for HomeScreen to become active, then push LevelSelectionScreen!
+    if (g_active_jump.stage == 2) {
+        ++g_active_jump.wait_frames;
+        if (g_active_jump.wait_frames < 18) return;
+        if (FindActiveScreenByClass(g_cls_lvl_select_screen) != nullptr) {
+            g_active_jump.stage = 3;
+            g_active_jump.wait_frames = 0;
+            return;
+        }
+        if (void* hs = FindActiveScreenByClass(g_cls_home_screen)) {
+            if (g_mi_home_on_song_select) {
+                Invoke(g_mi_home_on_song_select, hs, nullptr);
+                LOGI("JumpToLevel('%s'): opened SongSelect via HomeScreen!", g_active_jump.folder_name.c_str());
+                g_active_jump.stage = 3;
+                g_active_jump.wait_frames = 0;
+                return;
+            }
+        }
+        if (g_active_jump.wait_frames > 120) {
+            g_has_active_jump = false;
+        }
+        return;
+    }
+
+    // Stage 3: Wait until LevelSelectionScreen is active & initialized, then select the target Difficulty!
+    if (g_active_jump.stage == 3) {
+        ++g_active_jump.wait_frames;
+        void* lss = FindActiveScreenByClass(g_cls_lvl_select_screen);
+        if (lss && g_active_jump.wait_frames >= 22) {
+            RefreshSongSelectGroupings();
+            if (g_mi_lvl_select_select) {
+                void* sargs[1] = {best_diff};
+                Invoke(g_mi_lvl_select_select, nullptr, sargs);
+            }
+            LOGI("JumpToLevel('%s'): selected target Difficulty inside active LevelSelectionScreen!",
+                 g_active_jump.folder_name.c_str());
+            g_has_active_jump = false;
+        } else if (g_active_jump.wait_frames > 150) {
+            g_has_active_jump = false;
+        }
+    }
+}
+
 void ProcessMainThreadJobs() {
     std::vector<PlaylistAttachJob> pl_jobs;
     std::vector<OffsetJob> offsets;
+    std::vector<JumpJob> jumps;
     {
         std::lock_guard<std::mutex> lk(g_job_mu);
         pl_jobs.swap(g_playlist_jobs);
         offsets.swap(g_offset_jobs);
+        jumps.swap(g_jump_jobs);
     }
     for (const auto& pj : pl_jobs) {
         AttachToPlaylistMainThread(pj);
@@ -879,6 +1078,11 @@ void ProcessMainThreadJobs() {
     if (g_need_refresh_groupings.exchange(false)) {
         RefreshSongSelectGroupings();
     }
+    if (!jumps.empty()) {
+        g_active_jump = jumps.back();
+        g_has_active_jump = true;
+    }
+    StepJumpJobMainThread();
 }
 
 void PeriodicUiSync() {
@@ -1194,6 +1398,9 @@ void PluginInitThread() {
     g_cls_data_library = get_class("AstroDX.Runtime.dll", "AstroDX.Cache", "DataLibrary");
     g_cls_level = get_class("AstroDX.Runtime.dll", "AstroDX.Cache", "Level");
     g_cls_playlist = get_class("AstroDX.Runtime.dll", "AstroDX.Cache", "Playlist");
+    g_cls_home_screen = get_class("AstroDX.Runtime.dll", "AstroDX.Hub.Home", "HomeScreen");
+    g_cls_lvl_select_screen = get_class("AstroDX.Runtime.dll", "AstroDX.Hub.LevelSelection", "LevelSelectionScreen");
+    g_cls_navigation = get_class("AstroDX.Runtime.dll", "AstroDX.UI.Management", "Navigation");
 
     void* cls_obj = get_class("UnityEngine.CoreModule.dll", "UnityEngine", "Object");
     void* cls_comp = get_class("UnityEngine.CoreModule.dll", "UnityEngine", "Component");
@@ -1232,6 +1439,10 @@ void PluginInitThread() {
     }
     g_mi_level_from_rel = get_method(g_cls_level, "FromRelativePath", 1);
     g_mi_level_update = get_method(g_cls_level, "Update", 0);
+    g_mi_level_get_diffs = get_method(g_cls_level, "get_Difficulties", 0);
+    g_mi_home_on_song_select = get_method(g_cls_home_screen, "OnSongSelectButtonClicked", 0);
+    g_mi_lvl_select_select = get_method(g_cls_lvl_select_screen, "Select", 1);
+    g_mi_nav_pop = get_method(g_cls_navigation, "Pop", 0);
     g_mi_pl_create_by_name = get_method(g_cls_playlist, "CreateByName", 1);
     g_mi_pl_get_name = get_method(g_cls_playlist, "get_Name", 0);
     g_mi_pl_save = get_method(g_cls_playlist, "Save", 0);
@@ -1386,6 +1597,23 @@ void JNICALL Native_DeleteLevel(JNIEnv* env, jclass, jstring jFolderName) {
     if (thr && g_il2cpp.thread_detach) g_il2cpp.thread_detach(thr);
 }
 
+jboolean JNICALL Native_IsLevelIndexed(JNIEnv* env, jclass, jstring jFolderName) {
+    std::string fn = JStringToUtf8(env, jFolderName);
+    if (fn.empty() || !g_domain || !g_il2cpp.thread_attach) return JNI_FALSE;
+    void* thr = g_il2cpp.thread_attach(g_domain);
+    bool ok = IsLevelIndexedWithDifficulties(fn);
+    if (thr && g_il2cpp.thread_detach) g_il2cpp.thread_detach(thr);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+void JNICALL Native_JumpToLevel(JNIEnv* env, jclass, jstring jFolderName, jstring jCollectionName) {
+    std::string fn = JStringToUtf8(env, jFolderName);
+    std::string cn = JStringToUtf8(env, jCollectionName);
+    if (fn.empty()) return;
+    std::lock_guard<std::mutex> lk(g_job_mu);
+    g_jump_jobs.push_back(JumpJob{fn, cn, 0, 0});
+}
+
 jfloatArray JNICALL Native_GetCurrentOffsets(JNIEnv* env, jclass) {
     jfloatArray arr = env->NewFloatArray(2);
     if (!arr) return nullptr;
@@ -1426,6 +1654,10 @@ void RegisterJavaBridge(JNIEnv* env) {
          reinterpret_cast<void*>(&Native_InstallChartToCollection)},
         {"nativeDeleteLevel", "(Ljava/lang/String;)V",
          reinterpret_cast<void*>(&Native_DeleteLevel)},
+        {"nativeIsLevelIndexed", "(Ljava/lang/String;)Z",
+         reinterpret_cast<void*>(&Native_IsLevelIndexed)},
+        {"nativeJumpToLevel", "(Ljava/lang/String;Ljava/lang/String;)V",
+         reinterpret_cast<void*>(&Native_JumpToLevel)},
         {"nativeGetCurrentOffsets", "()[F",
          reinterpret_cast<void*>(&Native_GetCurrentOffsets)},
         {"nativeApplyOffsets", "(FF)V",

@@ -1,7 +1,6 @@
 package com.astrodx.plugin;
 
 import android.app.Activity;
-import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -15,7 +14,6 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.Window;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.ImageView;
@@ -58,7 +56,7 @@ public final class ChartDetailDialog {
             "", "#1EA3DF", "#22BB5B", "#FB9C2D", "#F64861", "#9E45E2", "#BA67F8", "#FF529A"
     };
 
-    private static volatile Dialog sCurrentDialog;
+    private static volatile ImmersiveUiHelper.OverlayHandle sCurrentOverlay;
 
     public static void showForLevelId(final int levelId) {
         final LocalSpaceServer.ChartDetailInfo info = LocalSpaceServer.getChartDetailInfo(levelId);
@@ -71,11 +69,8 @@ public final class ChartDetailDialog {
             public void run() {
                 Activity act = WebViewSessionEngine.getUnityActivity();
                 if (act == null || act.isFinishing()) return;
-                if (sCurrentDialog != null && sCurrentDialog.isShowing()) {
-                    try {
-                        sCurrentDialog.dismiss();
-                    } catch (Throwable ignored) {
-                    }
+                if (sCurrentOverlay != null && sCurrentOverlay.isShowing()) {
+                    sCurrentOverlay.dismiss();
                 }
                 buildAndShow(act, info);
             }
@@ -142,16 +137,13 @@ public final class ChartDetailDialog {
     }
 
     private static void buildAndShow(final Activity act, final LocalSpaceServer.ChartDetailInfo info) {
-        final Dialog dlg = new Dialog(act, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
-        dlg.setOwnerActivity(act);
-        dlg.setCancelable(true);
-        ImmersiveUiHelper.prepareImmersiveWindow(dlg);
+        final ImmersiveUiHelper.OverlayHandle[] overlayRef = new ImmersiveUiHelper.OverlayHandle[1];
 
-        // Dimmed backdrop with safe-area padding for cutouts & navigation/gesture bars
+        // Dimmed backdrop with safe-area padding for cutouts & navigation/gesture bars (in-Activity, zero nav bar wakeup!)
         LinearLayout backdrop = new LinearLayout(act);
         backdrop.setOrientation(LinearLayout.VERTICAL);
         backdrop.setGravity(Gravity.CENTER);
-        backdrop.setBackgroundColor(Color.parseColor("#B8050810"));
+        backdrop.setBackgroundColor(Color.parseColor("#CC050810"));
         ImmersiveUiHelper.applySafeAreaPadding(backdrop, 26, 18, 26, 22);
 
         // Main card
@@ -236,7 +228,7 @@ public final class ChartDetailDialog {
         Button closeBtn = makeButton(act, "✕ 关闭", Color.parseColor("#334155"), new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                dlg.dismiss();
+                if (overlayRef[0] != null) overlayRef[0].dismiss();
             }
         });
         titleRow.addView(closeBtn);
@@ -329,6 +321,14 @@ public final class ChartDetailDialog {
         pvCheck.setLayoutParams(pvLp);
         btnRow.addView(pvCheck);
 
+        final Button jumpBtn = makeButton(act, "▶ 跳转到该曲目", Color.parseColor("#16A34A"), null);
+        LinearLayout.LayoutParams jpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(act, 40));
+        jpLp.rightMargin = dp(act, 8);
+        jumpBtn.setLayoutParams(jpLp);
+        jumpBtn.setVisibility(View.GONE);
+        btnRow.addView(jumpBtn);
+
         final Button primaryBtn = makeButton(act, "⬇ 下载并安装", Color.parseColor("#2563EB"), null);
         LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(0, dp(act, 40), 1.0f);
         prLp.rightMargin = dp(act, 8);
@@ -344,31 +344,70 @@ public final class ChartDetailDialog {
         right.addView(btnRow);
         card.addView(right);
         backdrop.addView(card);
-        dlg.setContentView(backdrop);
-        sCurrentDialog = dlg;
+        overlayRef[0] = ImmersiveUiHelper.showOverlay(act, backdrop, true, null);
+        sCurrentOverlay = overlayRef[0];
 
         final Runnable refreshInstallState = new Runnable() {
             @Override
             public void run() {
-                File inst = findInstalledFolder(act, info);
-                if (inst != null) {
-                    installBadge.setText("✓ 本地已安装 (" + inst.getName() + ")");
-                    installBadge.setTextColor(Color.parseColor("#4ADE80"));
-                    installBadge.setBackground(roundedBg(Color.parseColor("#133325"), 6, 0, 0, act));
-                    primaryBtn.setText("↻ 强制覆盖更新");
-                    primaryBtn.setBackground(roundedBg(Color.parseColor("#D97706"), 8, 0, 0, act));
-                    deleteBtn.setVisibility(View.VISIBLE);
-                } else {
+                final File inst = findInstalledFolder(act, info);
+                if (inst == null) {
                     installBadge.setText("尚未安装到本地曲库");
                     installBadge.setTextColor(Color.parseColor("#94A3B8"));
                     installBadge.setBackground(roundedBg(Color.parseColor("#1E293B"), 6, 0, 0, act));
                     primaryBtn.setText("⬇ 下载并安装到 [" + info.collectionName + "]");
                     primaryBtn.setBackground(roundedBg(Color.parseColor("#2563EB"), 8, 0, 0, act));
+                    jumpBtn.setVisibility(View.GONE);
                     deleteBtn.setVisibility(View.GONE);
+                    return;
                 }
+                // Check asynchronously whether DataLibrary actually indexed this folder with >=1 difficulty
+                EXEC.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean indexed = false;
+                        try {
+                            indexed = SpacePluginBridge.nativeIsLevelIndexed(inst.getName());
+                        } catch (Throwable ignored) {
+                        }
+                        final boolean isOk = indexed;
+                        MAIN.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (isOk) {
+                                    installBadge.setText("✓ 已安装并入库 (" + inst.getName() + ")");
+                                    installBadge.setTextColor(Color.parseColor("#4ADE80"));
+                                    installBadge.setBackground(roundedBg(Color.parseColor("#133325"), 6, 0, 0, act));
+                                    primaryBtn.setText("↻ 强制覆盖更新");
+                                    primaryBtn.setBackground(roundedBg(Color.parseColor("#D97706"), 8, 0, 0, act));
+                                    jumpBtn.setVisibility(View.VISIBLE);
+                                    deleteBtn.setVisibility(View.VISIBLE);
+                                } else {
+                                    installBadge.setText("⚠ 文件存在但未入库（点击覆盖修复）");
+                                    installBadge.setTextColor(Color.parseColor("#FBBF24"));
+                                    installBadge.setBackground(roundedBg(Color.parseColor("#3B280D"), 6, 0, 0, act));
+                                    primaryBtn.setText("↻ 重新下载并修复入库");
+                                    primaryBtn.setBackground(roundedBg(Color.parseColor("#D97706"), 8, 0, 0, act));
+                                    jumpBtn.setVisibility(View.GONE);
+                                    deleteBtn.setVisibility(View.VISIBLE);
+                                }
+                            }
+                        });
+                    }
+                });
             }
         };
         refreshInstallState.run();
+
+        jumpBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                File inst = findInstalledFolder(act, info);
+                if (inst == null) return;
+                if (overlayRef[0] != null) overlayRef[0].dismiss();
+                SpacePluginBridge.nativeJumpToLevel(inst.getName(), info.collectionName);
+            }
+        });
 
         primaryBtn.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -403,7 +442,7 @@ public final class ChartDetailDialog {
                                 deleteBtn.setEnabled(true);
                                 if (err == null || err.isEmpty()) {
                                     progressBar.setProgress(100);
-                                    progressText.setText("✓ 已安装并归类到收藏夹 [" + info.collectionName + "]！");
+                                    progressText.setText("✓ 已安装并归类到 [" + info.collectionName + "]，可点击左侧「▶ 跳转到该曲目」立即游玩！");
                                     refreshInstallState.run();
                                 } else {
                                     progressText.setText("✕ " + err);
@@ -443,8 +482,6 @@ public final class ChartDetailDialog {
                 }
             }
         });
-
-        ImmersiveUiHelper.showImmersive(dlg, false);
 
         // Async load cover art + extended remote metadata
         EXEC.execute(new Runnable() {
