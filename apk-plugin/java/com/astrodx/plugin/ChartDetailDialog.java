@@ -28,7 +28,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -113,9 +115,21 @@ public final class ChartDetailDialog {
     }
 
     private static File getLevelsRoot(Activity act) {
+        try {
+            String nativeDir = SpacePluginBridge.nativeGetLevelsDirectory();
+            if (nativeDir != null && !nativeDir.trim().isEmpty()) {
+                File f = new File(nativeDir.trim());
+                if (!f.exists()) f.mkdirs();
+                return f;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "nativeGetLevelsDirectory fallback: " + t.getMessage());
+        }
         File ext = act.getExternalFilesDir(null);
         if (ext == null) ext = act.getFilesDir();
-        return new File(ext, "levels");
+        File f = new File(ext, "levels");
+        if (!f.exists()) f.mkdirs();
+        return f;
     }
 
     private static File findInstalledFolder(Activity act, LocalSpaceServer.ChartDetailInfo info) {
@@ -372,7 +386,7 @@ public final class ChartDetailDialog {
                 EXEC.execute(new Runnable() {
                     @Override
                     public void run() {
-                        boolean ok = downloadExtractAndInstall(act, info, withVideo, overwrite,
+                        final String err = downloadExtractAndInstall(act, info, withVideo, overwrite,
                                 new LocalSpaceServer.ProgressCallback() {
                                     @Override
                                     public void onProgress(final int pct, final String msg) {
@@ -390,12 +404,12 @@ public final class ChartDetailDialog {
                             public void run() {
                                 primaryBtn.setEnabled(true);
                                 deleteBtn.setEnabled(true);
-                                if (ok) {
+                                if (err == null || err.isEmpty()) {
                                     progressBar.setProgress(100);
                                     progressText.setText("✓ 已安装并归类到收藏夹 [" + info.collectionName + "]！");
                                     refreshInstallState.run();
                                 } else {
-                                    progressText.setText("✕ 下载失败，请确认网络或点击源胶囊重新过人机验证");
+                                    progressText.setText("✕ " + err);
                                 }
                             }
                         });
@@ -483,26 +497,39 @@ public final class ChartDetailDialog {
         return sb.toString();
     }
 
-    private static boolean downloadExtractAndInstall(
+    /**
+     * Downloads into a sibling temp dir inside DataLibrary.LevelsDirectory, atomically moves/copies
+     * into the exact final folder DataLibrary.LevelsDirectory/<folderName> (avoiding cross-dir FUSE
+     * Directory.Move failures on Android 13-15 / HyperOS when SimaiFile holds maidata.txt open),
+     * then registers into AstroDX's DataLibrary & per-source Collection.
+     *
+     * @return "" on success, or human-readable error message on failure.
+     */
+    private static String downloadExtractAndInstall(
             Activity act,
             LocalSpaceServer.ChartDetailInfo info,
             boolean withVideo,
             boolean overwrite,
             LocalSpaceServer.ProgressCallback cb) {
         try {
-            File baseCache = act.getExternalCacheDir();
-            if (baseCache == null) baseCache = act.getCacheDir();
-            File stageDir = new File(new File(baseCache, "chart_stage"), info.folderName);
-            deleteRecursive(stageDir);
-            stageDir.mkdirs();
-
-            boolean fetched = LocalSpaceServer.downloadChartFilesToDir(info.levelId, stageDir, withVideo, cb);
-            if (!fetched) {
-                return false;
+            File levelsRoot = getLevelsRoot(act);
+            if (!levelsRoot.exists() && !levelsRoot.mkdirs()) {
+                return "无法创建曲库目录: " + levelsRoot.getAbsolutePath();
             }
 
-            // If legacy "127.0.0.1.<id>" folder existed, remove it on overwrite so no duplicates stay in Library
-            File levelsRoot = getLevelsRoot(act);
+            File tmpDir = new File(levelsRoot, ".dl_" + info.folderName);
+            deleteRecursive(tmpDir);
+            if (!tmpDir.mkdirs()) {
+                return "无法创建临时下载目录: " + tmpDir.getAbsolutePath();
+            }
+
+            boolean fetched = LocalSpaceServer.downloadChartFilesToDir(info.levelId, tmpDir, withVideo, cb);
+            if (!fetched) {
+                deleteRecursive(tmpDir);
+                return "下载失败，请确认网络或点击源胶囊重新过人机验证";
+            }
+
+            // Clean legacy "127.0.0.1.<id>" folder if present on overwrite
             if (overwrite) {
                 File legacy = new File(levelsRoot, "127.0.0.1." + info.levelId);
                 if (legacy.isDirectory()) {
@@ -511,15 +538,60 @@ public final class ChartDetailDialog {
                 }
             }
 
-            cb.onProgress(92, "正在注册到 AstroDX 曲库与收藏夹 [" + info.collectionName + "]...");
-            SpacePluginBridge.nativeInstallChartToCollection(
-                    stageDir.getAbsolutePath(),
+            cb.onProgress(88, "正在落盘到曲库目录 " + info.folderName + "...");
+            File finalDir = new File(levelsRoot, info.folderName);
+            if (finalDir.exists()) {
+                deleteRecursive(finalDir);
+            }
+            if (!moveOrCopyDir(tmpDir, finalDir)) {
+                deleteRecursive(tmpDir);
+                return "写入曲库目录失败: " + finalDir.getAbsolutePath();
+            }
+
+            File maiCheck = new File(finalDir, "maidata.txt");
+            if (!maiCheck.isFile() || maiCheck.length() == 0) {
+                return "谱面文件 maidata.txt 缺失，请重试";
+            }
+
+            cb.onProgress(94, "正在注册到 AstroDX 曲库与收藏夹 [" + info.collectionName + "]...");
+            String nativeErr = SpacePluginBridge.nativeInstallChartToCollection(
+                    finalDir.getAbsolutePath(),
                     info.folderName,
                     info.collectionName,
                     overwrite);
-            return true;
+            return nativeErr != null ? nativeErr : "";
         } catch (Throwable t) {
             Log.e(TAG, "downloadExtractAndInstall error", t);
+            return "安装异常: " + t.getMessage();
+        }
+    }
+
+    private static boolean moveOrCopyDir(File src, File dst) {
+        if (src.renameTo(dst)) {
+            return true;
+        }
+        // Fallback: explicit file-by-file copy (100% immune to FUSE rename restrictions on HyperOS/Android 14+)
+        try {
+            if (!dst.exists() && !dst.mkdirs()) return false;
+            File[] kids = src.listFiles();
+            if (kids == null) return false;
+            byte[] buf = new byte[32768];
+            for (File k : kids) {
+                File target = new File(dst, k.getName());
+                if (k.isDirectory()) {
+                    if (!moveOrCopyDir(k, target)) return false;
+                } else {
+                    try (FileInputStream fis = new FileInputStream(k);
+                         FileOutputStream fos = new FileOutputStream(target)) {
+                        int n;
+                        while ((n = fis.read(buf)) > 0) fos.write(buf, 0, n);
+                    }
+                }
+            }
+            deleteRecursive(src);
+            return true;
+        } catch (IOException e) {
+            Log.e(TAG, "moveOrCopyDir fallback failed", e);
             return false;
         }
     }

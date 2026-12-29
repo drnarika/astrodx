@@ -60,6 +60,7 @@ using fn_class_get_name = const char* (*)(void*);
 using fn_class_get_method = void* (*)(void*, const char*, int);
 using fn_class_get_field = void* (*)(void*, const char*);
 using fn_field_get_offset = uint32_t (*)(void*);
+using fn_field_static_get_value = void (*)(void*, void*);
 using fn_method_get_param = void* (*)(void*, uint32_t);
 using fn_type_get_name = char* (*)(void*);
 using fn_string_new = void* (*)(const char*);
@@ -84,6 +85,7 @@ struct Il2CppApi {
     fn_class_get_method class_get_method = nullptr;
     fn_class_get_field class_get_field = nullptr;
     fn_field_get_offset field_get_offset = nullptr;
+    fn_field_static_get_value field_static_get_value = nullptr;
     fn_method_get_param method_get_param = nullptr;
     fn_type_get_name type_get_name = nullptr;
     fn_string_new string_new = nullptr;
@@ -106,7 +108,11 @@ void* g_cls_pl_disc = nullptr;
 void* g_cls_lvl_grid_item = nullptr;
 void* g_cls_level_snapshot = nullptr;
 void* g_cls_data_library = nullptr;
+void* g_cls_level = nullptr;
 void* g_cls_playlist = nullptr;
+void* g_fld_dl_levels_dir = nullptr;
+void* g_mi_level_from_rel = nullptr;
+void* g_mi_level_update = nullptr;
 void* g_mi_settings_get_default = nullptr;
 void* g_mi_settings_get_cred = nullptr;
 void* g_mi_settings_get_judgement = nullptr;
@@ -727,42 +733,92 @@ void DeleteLevelFromLibraryMainThread(const std::string& folder_name) {
     LOGI("Deleted level '%s' from DataLibrary & playlists.", folder_name.c_str());
 }
 
-void InstallChartToCollectionSync(
-        const std::string& stage_path,
+std::string GetDataLibraryLevelsDir() {
+    if (!g_fld_dl_levels_dir || !g_il2cpp.field_static_get_value) return {};
+    void* str_obj = nullptr;
+    g_il2cpp.field_static_get_value(g_fld_dl_levels_dir, &str_obj);
+    return ReadIl2CppString(str_obj);
+}
+
+std::string InstallChartToCollectionSync(
+        const std::string& level_dir_path,
         const std::string& folder_name,
         const std::string& collection_name,
         bool force_overwrite) {
     if (!g_mi_dl_get_instance || !g_mi_dl_install_level) {
         LOGE("InstallChartToCollectionSync: DataLibrary methods unresolved!");
-        return;
+        return "DataLibrary API 未就绪";
     }
     void* lib = Invoke(g_mi_dl_get_instance, nullptr, nullptr);
     if (!lib) {
         LOGE("DataLibrary.Instance is null!");
-        return;
+        return "DataLibrary.Instance 为空";
     }
 
-    if (force_overwrite) {
-        DeleteLevelFromLibraryMainThread(folder_name);
+    // Remove old metadata entry on overwrite WITHOUT deleting the newly written final folder!
+    if (force_overwrite && g_mi_dl_get_level_metadata && g_il2cpp.object_get_class) {
+        void* meta = Invoke(g_mi_dl_get_level_metadata, lib, nullptr);
+        if (meta) {
+            void* mcls = g_il2cpp.object_get_class(meta);
+            void* mi_rem = mcls ? g_il2cpp.class_get_method(mcls, "Remove", 1) : nullptr;
+            if (mi_rem) {
+                void* k = g_il2cpp.string_new(folder_name.c_str());
+                void* rargs[1] = {k};
+                Invoke(mi_rem, meta, rargs);
+            }
+        }
     }
 
-    // 1. Install staged directory using its clean folder name (useFolderName = true)
-    void* stage_str = g_il2cpp.string_new(stage_path.c_str());
+    // 1. Call DataLibrary.InstallLevel(finalLevelDirPath, true).
+    // Because level_dir_path ALREADY equals Path.Combine(LevelsDirectory, folder_name),
+    // InstallLevel skips Directory.Move completely (zero FUSE/EBUSY/EXDEV failure on Xiaomi HyperOS / Android 14+!).
+    void* path_str = g_il2cpp.string_new(level_dir_path.c_str());
     uint8_t use_folder_name = 1;
-    void* iargs[2] = {stage_str, &use_folder_name};
+    void* iargs[2] = {path_str, &use_folder_name};
     Invoke(g_mi_dl_install_level, lib, iargs);
-    LOGI("DataLibrary.InstallLevel('%s', true) completed -> folder='%s'",
-         stage_path.c_str(), folder_name.c_str());
 
-    // 2. Attach to per-source Collection safely on Unity Main Thread (avoids firing SongSelect UI events off-thread)
-    if (!collection_name.empty()) {
+    // 2. Verify LevelMetadata actually indexed folder_name; if InstallLevel returned an error object,
+    // register Level::FromRelativePath(folder_name) + Level::Update() directly!
+    bool indexed = false;
+    if (g_mi_dl_get_level_metadata && g_il2cpp.object_get_class) {
+        void* meta = Invoke(g_mi_dl_get_level_metadata, lib, nullptr);
+        if (meta) {
+            void* mcls = g_il2cpp.object_get_class(meta);
+            void* mi_contains = mcls ? g_il2cpp.class_get_method(mcls, "ContainsKey", 1) : nullptr;
+            void* mi_set_item = mcls ? g_il2cpp.class_get_method(mcls, "set_Item", 2) : nullptr;
+            void* k = g_il2cpp.string_new(folder_name.c_str());
+            if (mi_contains) {
+                void* cargs[1] = {k};
+                void* cbox = Invoke(mi_contains, meta, cargs);
+                if (cbox && *(reinterpret_cast<uint8_t*>(cbox) + 16) != 0) indexed = true;
+            }
+            if (!indexed && g_mi_level_from_rel && g_mi_level_update && mi_set_item) {
+                LOGW("InstallLevel did not index '%s'; applying direct Level::FromRelativePath + Update fallback!",
+                     folder_name.c_str());
+                void* fargs[1] = {k};
+                void* lvl = Invoke(g_mi_level_from_rel, nullptr, fargs);
+                if (lvl) {
+                    Invoke(g_mi_level_update, lvl, nullptr);
+                    void* sargs[2] = {k, lvl};
+                    Invoke(mi_set_item, meta, sargs);
+                    indexed = true;
+                }
+            }
+        }
+    }
+    LOGI("InstallChartToCollectionSync('%s') -> folder='%s' indexed=%d",
+         level_dir_path.c_str(), folder_name.c_str(), indexed ? 1 : 0);
+
+    // 3. Attach to per-source Collection safely on Unity Main Thread (avoids firing SongSelect UI events off-thread)
+    if (indexed && !collection_name.empty()) {
         std::lock_guard<std::mutex> lk(g_job_mu);
         g_playlist_jobs.push_back(PlaylistAttachJob{folder_name, collection_name});
     }
 
-    // 3. Persist DataLibrary cache & flag Unity main thread to refresh SongSelect groupings!
+    // 4. Persist DataLibrary cache & flag Unity main thread to refresh SongSelect groupings!
     if (g_mi_dl_save) Invoke(g_mi_dl_save, lib, nullptr);
     g_need_refresh_groupings.store(true);
+    return indexed ? std::string{} : std::string("谱面目录写入成功但索引失败，请点击曲库左上角刷新重试");
 }
 
 void AttachToPlaylistMainThread(const PlaylistAttachJob& job) {
@@ -1049,6 +1105,7 @@ bool LoadIl2CppSymbols(void* handle) {
     LOAD_SYM(class_get_method, "il2cpp_class_get_method_from_name");
     LOAD_SYM(class_get_field, "il2cpp_class_get_field_from_name");
     LOAD_SYM(field_get_offset, "il2cpp_field_get_offset");
+    g_il2cpp.field_static_get_value = reinterpret_cast<fn_field_static_get_value>(dlsym(handle, "il2cpp_field_static_get_value"));
     g_il2cpp.method_get_param = reinterpret_cast<fn_method_get_param>(dlsym(handle, "il2cpp_method_get_param"));
     g_il2cpp.type_get_name = reinterpret_cast<fn_type_get_name>(dlsym(handle, "il2cpp_type_get_name"));
     LOAD_SYM(string_new, "il2cpp_string_new");
@@ -1135,6 +1192,7 @@ void PluginInitThread() {
     g_cls_lvl_grid_item = get_class("AstroDX.Runtime.dll", "AstroDX.Hub.Space.LevelDiscovery", "LevelBrowserGridItem");
     g_cls_level_snapshot = get_class("AstroDX.Server.dll", "AstroDX.Server", "LevelSnapshot");
     g_cls_data_library = get_class("AstroDX.Runtime.dll", "AstroDX.Cache", "DataLibrary");
+    g_cls_level = get_class("AstroDX.Runtime.dll", "AstroDX.Cache", "Level");
     g_cls_playlist = get_class("AstroDX.Runtime.dll", "AstroDX.Cache", "Playlist");
 
     void* cls_obj = get_class("UnityEngine.CoreModule.dll", "UnityEngine", "Object");
@@ -1169,6 +1227,11 @@ void PluginInitThread() {
     g_mi_dl_delete_level = get_method(g_cls_data_library, "DeleteLevelWithFiles", 1);
     g_mi_dl_add_playlist = get_method(g_cls_data_library, "AddPlaylist", 1);
     g_mi_dl_save = get_method(g_cls_data_library, "Save", 0);
+    if (g_cls_data_library) {
+        g_fld_dl_levels_dir = g_il2cpp.class_get_field(g_cls_data_library, "LevelsDirectory");
+    }
+    g_mi_level_from_rel = get_method(g_cls_level, "FromRelativePath", 1);
+    g_mi_level_update = get_method(g_cls_level, "Update", 0);
     g_mi_pl_create_by_name = get_method(g_cls_playlist, "CreateByName", 1);
     g_mi_pl_get_name = get_method(g_cls_playlist, "get_Name", 0);
     g_mi_pl_save = get_method(g_cls_playlist, "Save", 0);
@@ -1294,16 +1357,25 @@ void PluginInitThread() {
 }
 
 // --- Native JNI Callbacks from Java UI ---
-void JNICALL Native_InstallChartToCollection(
-        JNIEnv* env, jclass, jstring jStagePath, jstring jFolderName, jstring jCollectionName, jboolean jOverwrite) {
-    std::string stage_path = JStringToUtf8(env, jStagePath);
+jstring JNICALL Native_GetLevelsDirectory(JNIEnv* env, jclass) {
+    if (!g_domain || !g_il2cpp.thread_attach) return env->NewStringUTF("");
+    void* thr = g_il2cpp.thread_attach(g_domain);
+    std::string dir = GetDataLibraryLevelsDir();
+    if (thr && g_il2cpp.thread_detach) g_il2cpp.thread_detach(thr);
+    return env->NewStringUTF(dir.c_str());
+}
+
+jstring JNICALL Native_InstallChartToCollection(
+        JNIEnv* env, jclass, jstring jLevelDirPath, jstring jFolderName, jstring jCollectionName, jboolean jOverwrite) {
+    std::string level_dir_path = JStringToUtf8(env, jLevelDirPath);
     std::string folder_name = JStringToUtf8(env, jFolderName);
     std::string collection_name = JStringToUtf8(env, jCollectionName);
     bool force_overwrite = (jOverwrite == JNI_TRUE);
-    if (!g_domain || !g_il2cpp.thread_attach) return;
+    if (!g_domain || !g_il2cpp.thread_attach) return env->NewStringUTF("IL2CPP 未就绪");
     void* thr = g_il2cpp.thread_attach(g_domain);
-    InstallChartToCollectionSync(stage_path, folder_name, collection_name, force_overwrite);
+    std::string err = InstallChartToCollectionSync(level_dir_path, folder_name, collection_name, force_overwrite);
     if (thr && g_il2cpp.thread_detach) g_il2cpp.thread_detach(thr);
+    return env->NewStringUTF(err.c_str());
 }
 
 void JNICALL Native_DeleteLevel(JNIEnv* env, jclass, jstring jFolderName) {
@@ -1348,7 +1420,9 @@ void RegisterJavaBridge(JNIEnv* env) {
     g_mid_set_settings_overlay = env->GetStaticMethodID(g_bridge_cls, "setSettingsOverlayVisible", "(Z)V");
 
     static const JNINativeMethod kNatives[] = {
-        {"nativeInstallChartToCollection", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+        {"nativeGetLevelsDirectory", "()Ljava/lang/String;",
+         reinterpret_cast<void*>(&Native_GetLevelsDirectory)},
+        {"nativeInstallChartToCollection", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;",
          reinterpret_cast<void*>(&Native_InstallChartToCollection)},
         {"nativeDeleteLevel", "(Ljava/lang/String;)V",
          reinterpret_cast<void*>(&Native_DeleteLevel)},

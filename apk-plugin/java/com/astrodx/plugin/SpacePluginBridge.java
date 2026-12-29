@@ -53,9 +53,11 @@ public final class SpacePluginBridge {
         OffsetCalibrationDialog.setSettingsOverlayVisible(visible);
     }
 
-    // Native callbacks registered by libmain.so on JNI_OnLoad (executed safely on Unity Main Thread)
-    public static native void nativeInstallChartToCollection(
-            String stageFolderPath, String targetFolderName, String collectionName, boolean forceOverwrite);
+    // Native callbacks registered by libmain.so on JNI_OnLoad
+    public static native String nativeGetLevelsDirectory();
+
+    public static native String nativeInstallChartToCollection(
+            String finalLevelDirPath, String targetFolderName, String collectionName, boolean forceOverwrite);
 
     public static native void nativeDeleteLevel(String folderName);
 
