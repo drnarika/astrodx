@@ -376,12 +376,19 @@ def build_dex(tc: dict, java_dir: str, build_dir: str) -> str:
     if not class_files:
         raise RuntimeError("No .class files produced by javac!")
 
+    # Pack .class files into a single jar so Windows cmd.exe never hits the 8191-char CLI limit on d8.bat
+    classes_jar = os.path.join(build_dir, "plugin_classes.jar")
+    with zipfile.ZipFile(classes_jar, "w", compression=zipfile.ZIP_STORED) as zf:
+        for cf in class_files:
+            arcname = os.path.relpath(cf, cls_dir).replace("\\", "/")
+            zf.write(cf, arcname)
+
     run([
         *wrap_tool_cmd(tc["d8"]),
         "--min-api", "25",
         "--lib", tc["android_jar"],
         "--output", dex_dir,
-        *class_files,
+        classes_jar,
     ])
 
     dex_path = os.path.join(dex_dir, "classes.dex")

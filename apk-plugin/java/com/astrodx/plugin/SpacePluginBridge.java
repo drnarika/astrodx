@@ -53,6 +53,10 @@ public final class SpacePluginBridge {
         OffsetCalibrationDialog.setSettingsOverlayVisible(visible);
     }
 
+    public static void setSpaceDiscoveryOverlayVisible(boolean visible) {
+        SpaceFilterBar.setVisible(visible);
+    }
+
     // Native callbacks registered by libmain.so on JNI_OnLoad
     public static native String nativeGetLevelsDirectory();
 
@@ -64,6 +68,12 @@ public final class SpacePluginBridge {
     public static native boolean nativeIsLevelIndexed(String folderName);
 
     public static native void nativeJumpToLevel(String folderName, String collectionName);
+
+    public static native void nativeSetDiscoveryPage(int page0Based);
+
+    public static native void nativeReloadDiscovery();
+
+    public static native void nativeSwitchSource(int sourceIndex);
 
     public static native float[] nativeGetCurrentOffsets();
 

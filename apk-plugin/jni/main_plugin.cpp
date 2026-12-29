@@ -45,6 +45,7 @@ jmethodID g_mid_open_verify = nullptr;
 jmethodID g_mid_show_toast = nullptr;
 jmethodID g_mid_open_chart_detail = nullptr;
 jmethodID g_mid_set_settings_overlay = nullptr;
+jmethodID g_mid_set_space_disc_overlay = nullptr;
 
 // --- IL2CPP Dynamic C API ---
 using fn_domain_get = void* (*)();
@@ -154,10 +155,13 @@ void* g_mi_go_set_active = nullptr;
 void* g_mi_tr_get_parent = nullptr;
 void* g_mi_tr_child_count = nullptr;
 void* g_mi_tr_get_child = nullptr;
+void* g_mi_tr_get_local_scale = nullptr;
+void* g_mi_tr_set_local_scale = nullptr;
 void* g_mi_tmp_set_text = nullptr;
 void* g_mi_input_set_text = nullptr;
 void* g_mi_lvl_on_page_submit = nullptr;
 void* g_mi_pl_on_page_submit = nullptr;
+void* g_mi_lvl_on_process_query = nullptr;
 
 uint32_t g_off_cred_sel_idx = 0x10;
 uint32_t g_off_cred_servers = 0x18;
@@ -180,8 +184,13 @@ std::array<void*, kSources.size()> g_server_configs = {};
 std::atomic<int> g_active_idx{0};
 bool g_cred_synced = false;
 bool g_last_settings_visible = false;
+bool g_last_space_disc_visible = false;
+bool g_next_arrow_flipped = false;
 void* g_current_space_screen = nullptr;
 std::atomic<int64_t> g_last_action_ms{0};
+std::atomic<int32_t> g_pending_set_page{-1};
+std::atomic<bool> g_pending_reload_discovery{false};
+std::atomic<int32_t> g_pending_switch_source{-1};
 
 // Live offset cache (seconds)
 std::atomic<float> g_cached_music_offset{0.0f};
@@ -222,6 +231,8 @@ fn_il2cpp_4 g_orig_es_update = nullptr;
 fn_il2cpp_4 g_orig_action_btn_click = nullptr;
 fn_il2cpp_4 g_orig_lvl_on_query = nullptr;
 fn_il2cpp_4 g_orig_pl_on_query = nullptr;
+fn_il2cpp_4 g_orig_lvl_on_page_submit = nullptr;
+fn_il2cpp_4 g_orig_pl_on_page_submit = nullptr;
 fn_il2cpp_4 g_orig_lvl_item_on_data = nullptr;
 fn_il2cpp_4 g_orig_lvl_item_on_click = nullptr;
 fn_il2cpp_ret_ptr g_orig_get_selected_server = nullptr;
@@ -456,36 +467,80 @@ void SetInputFieldText(void* input_field, const std::string& text) {
     Invoke(g_mi_input_set_text, input_field, args);
 }
 
-void StepDiscoveryPage(int delta) {
+void SetDiscoveryPage0Based(int32_t page0) {
     if (void* ld = FindActiveScreenByClass(g_cls_lvl_disc)) {
-        int32_t cur = 0, max_p = 0;
-        std::memcpy(&cur, reinterpret_cast<uint8_t*>(ld) + g_off_lvl_disc_page, sizeof(cur));
+        int32_t max_p = 0;
         std::memcpy(&max_p, reinterpret_cast<uint8_t*>(ld) + g_off_lvl_disc_max_page, sizeof(max_p));
-        int32_t nxt = cur + delta;
+        int32_t nxt = page0;
         if (nxt < 0) nxt = 0;
         if (max_p > 0 && nxt > max_p) nxt = max_p;
-        if (nxt != cur && g_mi_lvl_on_page_submit) {
+        if (g_orig_lvl_on_page_submit) {
             std::string s = std::to_string(nxt);
-            LOGI("LevelDiscovery pagination button: page %d -> %d (max=%d)", cur, nxt, max_p);
+            void* s_obj = g_il2cpp.string_new(s.c_str());
+            g_orig_lvl_on_page_submit(ld, s_obj, nullptr, nullptr);
+        } else if (g_mi_lvl_on_page_submit) {
+            std::string s = std::to_string(nxt);
             void* s_obj = g_il2cpp.string_new(s.c_str());
             void* args[1] = {s_obj};
             Invoke(g_mi_lvl_on_page_submit, ld, args);
         }
+        // Display human-friendly 1-based page number in native pageInput!
+        void* inp = nullptr;
+        std::memcpy(&inp, reinterpret_cast<uint8_t*>(ld) + g_off_lvl_disc_page_input, sizeof(inp));
+        SetInputFieldText(inp, std::to_string(nxt + 1));
         return;
     }
     if (void* pd = FindActiveScreenByClass(g_cls_pl_disc)) {
-        int32_t cur = 0, max_p = 0;
-        std::memcpy(&cur, reinterpret_cast<uint8_t*>(pd) + g_off_pl_disc_page, sizeof(cur));
+        int32_t max_p = 0;
         std::memcpy(&max_p, reinterpret_cast<uint8_t*>(pd) + g_off_pl_disc_max_page, sizeof(max_p));
-        int32_t nxt = cur + delta;
+        int32_t nxt = page0;
         if (nxt < 0) nxt = 0;
         if (max_p > 0 && nxt > max_p) nxt = max_p;
-        if (nxt != cur && g_mi_pl_on_page_submit) {
+        if (g_orig_pl_on_page_submit) {
             std::string s = std::to_string(nxt);
-            LOGI("PlaylistDiscovery pagination button: page %d -> %d (max=%d)", cur, nxt, max_p);
+            void* s_obj = g_il2cpp.string_new(s.c_str());
+            g_orig_pl_on_page_submit(pd, s_obj, nullptr, nullptr);
+        } else if (g_mi_pl_on_page_submit) {
+            std::string s = std::to_string(nxt);
             void* s_obj = g_il2cpp.string_new(s.c_str());
             void* args[1] = {s_obj};
             Invoke(g_mi_pl_on_page_submit, pd, args);
+        }
+        void* inp = nullptr;
+        std::memcpy(&inp, reinterpret_cast<uint8_t*>(pd) + g_off_pl_disc_page_input, sizeof(inp));
+        SetInputFieldText(inp, std::to_string(nxt + 1));
+    }
+}
+
+void StepDiscoveryPage(int delta) {
+    if (void* ld = FindActiveScreenByClass(g_cls_lvl_disc)) {
+        int32_t cur = 0;
+        std::memcpy(&cur, reinterpret_cast<uint8_t*>(ld) + g_off_lvl_disc_page, sizeof(cur));
+        SetDiscoveryPage0Based(cur + delta);
+        return;
+    }
+    if (void* pd = FindActiveScreenByClass(g_cls_pl_disc)) {
+        int32_t cur = 0;
+        std::memcpy(&cur, reinterpret_cast<uint8_t*>(pd) + g_off_pl_disc_page, sizeof(cur));
+        SetDiscoveryPage0Based(cur + delta);
+    }
+}
+
+void ReloadActiveDiscoveryMainThread() {
+    if (void* ld = FindActiveScreenByClass(g_cls_lvl_disc)) {
+        int32_t zero = 0;
+        std::memcpy(reinterpret_cast<uint8_t*>(ld) + g_off_lvl_disc_page, &zero, sizeof(zero));
+        void* inp = nullptr;
+        std::memcpy(&inp, reinterpret_cast<uint8_t*>(ld) + g_off_lvl_disc_page_input, sizeof(inp));
+        SetInputFieldText(inp, "1");
+        if (g_orig_lvl_on_page_submit) {
+            void* s_obj = g_il2cpp.string_new("0");
+            g_orig_lvl_on_page_submit(ld, s_obj, nullptr, nullptr);
+            SetInputFieldText(inp, "1");
+        } else if (g_mi_lvl_on_process_query) {
+            void* s_obj = g_il2cpp.string_new("");
+            void* args[1] = {s_obj};
+            Invoke(g_mi_lvl_on_process_query, ld, args);
         }
     }
 }
@@ -1083,6 +1138,19 @@ void ProcessMainThreadJobs() {
         g_has_active_jump = true;
     }
     StepJumpJobMainThread();
+
+    int32_t sw_src = g_pending_switch_source.exchange(-1);
+    if (sw_src >= 0) {
+        ApplySourceIndex(sw_src, true);
+        ReloadActiveDiscoveryMainThread();
+    }
+    if (g_pending_reload_discovery.exchange(false)) {
+        ReloadActiveDiscoveryMainThread();
+    }
+    int32_t tgt_page = g_pending_set_page.exchange(-1);
+    if (tgt_page >= 0) {
+        SetDiscoveryPage0Based(tgt_page);
+    }
 }
 
 void PeriodicUiSync() {
@@ -1159,6 +1227,66 @@ void PeriodicUiSync() {
         g_last_settings_visible = in_settings;
         CallJavaStaticBool(g_mid_set_settings_overlay, in_settings);
     }
+
+    // 4. Show compact SpaceFilterBar ONLY while SpaceLevelDiscoveryScreen is active,
+    //    sync 1-based page display, and flip AstroDX's buggy left-pointing "Next Page" arrow right!
+    void* active_ld = FindActiveScreenByClass(g_cls_lvl_disc);
+    bool in_lvl_disc = (active_ld != nullptr);
+    if (in_lvl_disc != g_last_space_disc_visible) {
+        g_last_space_disc_visible = in_lvl_disc;
+        CallJavaStaticBool(g_mid_set_space_disc_overlay, in_lvl_disc);
+        if (in_lvl_disc) {
+            int32_t cur = 0;
+            std::memcpy(&cur, reinterpret_cast<uint8_t*>(active_ld) + g_off_lvl_disc_page, sizeof(cur));
+            void* inp = nullptr;
+            std::memcpy(&inp, reinterpret_cast<uint8_t*>(active_ld) + g_off_lvl_disc_page_input, sizeof(inp));
+            SetInputFieldText(inp, std::to_string(cur + 1));
+        }
+    }
+    if (in_lvl_disc && !g_next_arrow_flipped && g_cls_action_button && g_mi_tr_get_local_scale && g_mi_tr_set_local_scale) {
+        void* ab_sys_type = g_il2cpp.type_get_object(g_il2cpp.class_get_type(g_cls_action_button));
+        void* fargs[1] = {ab_sys_type};
+        void* arr = Invoke(g_mi_find_objs, nullptr, fargs);
+        if (arr) {
+            uint32_t len = 0;
+            std::memcpy(&len, reinterpret_cast<uint8_t*>(arr) + 24, sizeof(len));
+            auto** items = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(arr) + 32);
+            for (uint32_t i = 0; i < len; ++i) {
+                void* comp = items[i];
+                if (!comp) continue;
+                void* go = Invoke(g_mi_comp_get_go, comp, nullptr);
+                if (!go) continue;
+                if (Trim(ReadIl2CppString(Invoke(g_mi_obj_get_name, go, nullptr))) == "Next Page") {
+                    void* tr = Invoke(g_mi_comp_get_tr, comp, nullptr);
+                    // Flip ONLY the centered child icon Transform (never the parent button whose pivot shifts it!)
+                    if (tr && g_mi_tr_child_count && g_mi_tr_get_child) {
+                        void* cbox = Invoke(g_mi_tr_child_count, tr, nullptr);
+                        int32_t kcnt = 0;
+                        if (cbox) std::memcpy(&kcnt, reinterpret_cast<uint8_t*>(cbox) + 16, sizeof(kcnt));
+                        for (int32_t k = 0; k < kcnt; ++k) {
+                            int32_t ci = k;
+                            void* cargs[1] = {&ci};
+                            void* ch = Invoke(g_mi_tr_get_child, tr, cargs);
+                            if (!ch) continue;
+                            void* sbox = Invoke(g_mi_tr_get_local_scale, ch, nullptr);
+                            if (sbox) {
+                                float vec[3] = {1.f, 1.f, 1.f};
+                                std::memcpy(vec, reinterpret_cast<uint8_t*>(sbox) + 16, sizeof(vec));
+                                if (vec[0] > 0.f) {
+                                    vec[0] = -vec[0];
+                                    void* sargs[1] = {vec};
+                                    Invoke(g_mi_tr_set_local_scale, ch, sargs);
+                                }
+                            }
+                        }
+                        g_next_arrow_flipped = true;
+                        LOGI("Flipped Next Page child icon horizontally to point right!");
+                    }
+                    break;
+                }
+            }
+        }
+    }
 }
 
 // --- Hook Detours (NOTE: Never hook SpaceScreen.OnPush as void because it returns PrimeTween.Sequence!) ---
@@ -1231,13 +1359,59 @@ void Hook_SpaceScreen_OnOpenHomepage(void* thiz, void* /*method*/) {
     CallJavaStaticStr(g_mid_open_verify, key);
 }
 
+void Hook_LevelDiscovery_OnPageInputSubmitted(void* a0, void* a1, void* a2, void* a3) {
+    // Convert human 1-based page input ("1" -> 0, "2" -> 1) before invoking original 0-based handler!
+    int32_t p0 = 0;
+    std::string raw = Trim(ReadIl2CppString(a1));
+    try {
+        int32_t p1 = std::stoi(raw);
+        p0 = (p1 > 0) ? (p1 - 1) : 0;
+    } catch (...) {
+        p0 = 0;
+    }
+    if (a0) {
+        int32_t max_p = 0;
+        std::memcpy(&max_p, reinterpret_cast<uint8_t*>(a0) + g_off_lvl_disc_max_page, sizeof(max_p));
+        if (max_p > 0 && p0 > max_p) p0 = max_p;
+    }
+    void* zero_based_str = g_il2cpp.string_new(std::to_string(p0).c_str());
+    if (g_orig_lvl_on_page_submit) {
+        g_orig_lvl_on_page_submit(a0, zero_based_str, a2, a3);
+    }
+    if (a0) {
+        void* inp = nullptr;
+        std::memcpy(&inp, reinterpret_cast<uint8_t*>(a0) + g_off_lvl_disc_page_input, sizeof(inp));
+        SetInputFieldText(inp, std::to_string(p0 + 1));
+    }
+}
+
+void Hook_PlaylistDiscovery_OnPageInputSubmitted(void* a0, void* a1, void* a2, void* a3) {
+    int32_t p0 = 0;
+    std::string raw = Trim(ReadIl2CppString(a1));
+    try {
+        int32_t p1 = std::stoi(raw);
+        p0 = (p1 > 0) ? (p1 - 1) : 0;
+    } catch (...) {
+        p0 = 0;
+    }
+    void* zero_based_str = g_il2cpp.string_new(std::to_string(p0).c_str());
+    if (g_orig_pl_on_page_submit) {
+        g_orig_pl_on_page_submit(a0, zero_based_str, a2, a3);
+    }
+    if (a0) {
+        void* inp = nullptr;
+        std::memcpy(&inp, reinterpret_cast<uint8_t*>(a0) + g_off_pl_disc_page_input, sizeof(inp));
+        SetInputFieldText(inp, std::to_string(p0 + 1));
+    }
+}
+
 void Hook_LevelDiscovery_OnProcessQuery(void* a0, void* a1, void* a2, void* a3) {
     if (a0) {
         int32_t zero = 0;
         std::memcpy(reinterpret_cast<uint8_t*>(a0) + g_off_lvl_disc_page, &zero, sizeof(zero));
         void* inp = nullptr;
         std::memcpy(&inp, reinterpret_cast<uint8_t*>(a0) + g_off_lvl_disc_page_input, sizeof(inp));
-        SetInputFieldText(inp, "0");
+        SetInputFieldText(inp, "1");
     }
     if (g_orig_lvl_on_query) {
         g_orig_lvl_on_query(a0, a1, a2, a3);
@@ -1250,7 +1424,7 @@ void Hook_PlaylistDiscovery_OnProcessQuery(void* a0, void* a1, void* a2, void* a
         std::memcpy(reinterpret_cast<uint8_t*>(a0) + g_off_pl_disc_page, &zero, sizeof(zero));
         void* inp = nullptr;
         std::memcpy(&inp, reinterpret_cast<uint8_t*>(a0) + g_off_pl_disc_page_input, sizeof(inp));
-        SetInputFieldText(inp, "0");
+        SetInputFieldText(inp, "1");
     }
     if (g_orig_pl_on_query) {
         g_orig_pl_on_query(a0, a1, a2, a3);
@@ -1461,6 +1635,8 @@ void PluginInitThread() {
     g_mi_tr_get_parent = get_method(cls_tr, "get_parent", 0);
     g_mi_tr_child_count = get_method(cls_tr, "get_childCount", 0);
     g_mi_tr_get_child = get_method(cls_tr, "GetChild", 1);
+    g_mi_tr_get_local_scale = get_method(cls_tr, "get_localScale", 0);
+    g_mi_tr_set_local_scale = get_method(cls_tr, "set_localScale", 1);
     g_mi_tmp_set_text = get_method(cls_tmp, "set_text", 1);
     g_mi_input_set_text = get_method(cls_tmp_input, "set_text", 1);
 
@@ -1508,7 +1684,7 @@ void PluginInitThread() {
         adx_hook::InstallInlineHook(get_code(mi), reinterpret_cast<void*>(&Hook_EventSystem_Update),
                                     reinterpret_cast<void**>(&g_orig_es_update));
     }
-    // 6. Wire pagination arrows & reset _page = 0 whenever a new search query is submitted!
+    // 6. Wire pagination arrows, 1-based page input, & reset _page = 0 whenever a new search query is submitted!
     g_cls_lvl_disc = get_class("AstroDX.Runtime.dll", "AstroDX.Hub.Space.LevelDiscovery", "SpaceLevelDiscoveryScreen");
     if (g_cls_lvl_disc) {
         if (void* f = g_il2cpp.class_get_field(g_cls_lvl_disc, "pageInput"))
@@ -1518,8 +1694,15 @@ void PluginInitThread() {
         if (void* f = g_il2cpp.class_get_field(g_cls_lvl_disc, "_maxPageCount"))
             g_off_lvl_disc_max_page = g_il2cpp.field_get_offset(f);
         g_mi_lvl_on_page_submit = get_method(g_cls_lvl_disc, "OnPageInputSubmitted", 1);
-        if (void* mi = get_method(g_cls_lvl_disc, "OnProcessQuery", 1)) {
-            adx_hook::InstallInlineHook(get_code(mi), reinterpret_cast<void*>(&Hook_LevelDiscovery_OnProcessQuery),
+        if (g_mi_lvl_on_page_submit) {
+            adx_hook::InstallInlineHook(get_code(g_mi_lvl_on_page_submit),
+                                        reinterpret_cast<void*>(&Hook_LevelDiscovery_OnPageInputSubmitted),
+                                        reinterpret_cast<void**>(&g_orig_lvl_on_page_submit));
+        }
+        g_mi_lvl_on_process_query = get_method(g_cls_lvl_disc, "OnProcessQuery", 1);
+        if (g_mi_lvl_on_process_query) {
+            adx_hook::InstallInlineHook(get_code(g_mi_lvl_on_process_query),
+                                        reinterpret_cast<void*>(&Hook_LevelDiscovery_OnProcessQuery),
                                         reinterpret_cast<void**>(&g_orig_lvl_on_query));
         }
     }
@@ -1532,6 +1715,11 @@ void PluginInitThread() {
         if (void* f = g_il2cpp.class_get_field(g_cls_pl_disc, "_maxPageCount"))
             g_off_pl_disc_max_page = g_il2cpp.field_get_offset(f);
         g_mi_pl_on_page_submit = get_method(g_cls_pl_disc, "OnPageInputSubmitted", 1);
+        if (g_mi_pl_on_page_submit) {
+            adx_hook::InstallInlineHook(get_code(g_mi_pl_on_page_submit),
+                                        reinterpret_cast<void*>(&Hook_PlaylistDiscovery_OnPageInputSubmitted),
+                                        reinterpret_cast<void**>(&g_orig_pl_on_page_submit));
+        }
         if (void* mi = get_method(g_cls_pl_disc, "OnProcessQuery", 1)) {
             adx_hook::InstallInlineHook(get_code(mi), reinterpret_cast<void*>(&Hook_PlaylistDiscovery_OnProcessQuery),
                                         reinterpret_cast<void**>(&g_orig_pl_on_query));
@@ -1614,6 +1802,18 @@ void JNICALL Native_JumpToLevel(JNIEnv* env, jclass, jstring jFolderName, jstrin
     g_jump_jobs.push_back(JumpJob{fn, cn, 0, 0});
 }
 
+void JNICALL Native_SetDiscoveryPage(JNIEnv*, jclass, jint page0Based) {
+    g_pending_set_page.store(page0Based < 0 ? 0 : static_cast<int32_t>(page0Based));
+}
+
+void JNICALL Native_ReloadDiscovery(JNIEnv*, jclass) {
+    g_pending_reload_discovery.store(true);
+}
+
+void JNICALL Native_SwitchSource(JNIEnv*, jclass, jint sourceIndex) {
+    g_pending_switch_source.store(static_cast<int32_t>(sourceIndex));
+}
+
 jfloatArray JNICALL Native_GetCurrentOffsets(JNIEnv* env, jclass) {
     jfloatArray arr = env->NewFloatArray(2);
     if (!arr) return nullptr;
@@ -1646,6 +1846,7 @@ void RegisterJavaBridge(JNIEnv* env) {
     g_mid_show_toast = env->GetStaticMethodID(g_bridge_cls, "showToast", "(Ljava/lang/String;)V");
     g_mid_open_chart_detail = env->GetStaticMethodID(g_bridge_cls, "openChartDetail", "(I)V");
     g_mid_set_settings_overlay = env->GetStaticMethodID(g_bridge_cls, "setSettingsOverlayVisible", "(Z)V");
+    g_mid_set_space_disc_overlay = env->GetStaticMethodID(g_bridge_cls, "setSpaceDiscoveryOverlayVisible", "(Z)V");
 
     static const JNINativeMethod kNatives[] = {
         {"nativeGetLevelsDirectory", "()Ljava/lang/String;",
@@ -1658,6 +1859,12 @@ void RegisterJavaBridge(JNIEnv* env) {
          reinterpret_cast<void*>(&Native_IsLevelIndexed)},
         {"nativeJumpToLevel", "(Ljava/lang/String;Ljava/lang/String;)V",
          reinterpret_cast<void*>(&Native_JumpToLevel)},
+        {"nativeSetDiscoveryPage", "(I)V",
+         reinterpret_cast<void*>(&Native_SetDiscoveryPage)},
+        {"nativeReloadDiscovery", "()V",
+         reinterpret_cast<void*>(&Native_ReloadDiscovery)},
+        {"nativeSwitchSource", "(I)V",
+         reinterpret_cast<void*>(&Native_SwitchSource)},
         {"nativeGetCurrentOffsets", "()[F",
          reinterpret_cast<void*>(&Native_GetCurrentOffsets)},
         {"nativeApplyOffsets", "(FF)V",

@@ -99,10 +99,182 @@ public final class LocalSpaceServer {
         String aliasesText;
         String coverUrl;
         String fullCoverUrl;
+        String cabinet;      // "dx" | "std" | ""
+        boolean hasPv;
         String searchBlob;   // lowercase title + en + romaji + artist + aliases + id for instant search
         long timestampMs;
         List<String> levels = new ArrayList<>();
         List<String> tags = new ArrayList<>();
+    }
+
+    // --- Interactive Filter & Sort State (controlled by SpaceFilterBar) ---
+    private static volatile String sFilterDiff = "all";       // all|le11|12|13|13p|14|14p|15p|utage
+    private static volatile String sFilterSort = "default";   // default|hot|lv_desc|lv_asc|title
+    private static volatile String sFilterCabinet = "all";    // all|dx|std
+    private static volatile boolean sFilterOnlyUninstalled = false;
+    private static volatile boolean sFilterOnlyWithPv = false;
+
+    public static String getFilterDiff() { return sFilterDiff; }
+    public static void setFilterDiff(String v) { sFilterDiff = (v == null || v.isEmpty()) ? "all" : v; }
+    public static String getFilterSort() { return sFilterSort; }
+    public static void setFilterSort(String v) { sFilterSort = (v == null || v.isEmpty()) ? "default" : v; }
+    public static String getFilterCabinet() { return sFilterCabinet; }
+    public static void setFilterCabinet(String v) { sFilterCabinet = (v == null || v.isEmpty()) ? "all" : v; }
+    public static boolean isFilterOnlyUninstalled() { return sFilterOnlyUninstalled; }
+    public static void setFilterOnlyUninstalled(boolean v) { sFilterOnlyUninstalled = v; }
+    public static boolean isFilterOnlyWithPv() { return sFilterOnlyWithPv; }
+    public static void setFilterOnlyWithPv(boolean v) { sFilterOnlyWithPv = v; }
+
+    public static int getActiveExtraFilterCount() {
+        int c = 0;
+        if (sFilterOnlyUninstalled) c++;
+        if (sFilterOnlyWithPv) c++;
+        if (!"all".equals(sFilterCabinet)) c++;
+        return c;
+    }
+
+    public static void resetAllFilters() {
+        sFilterDiff = "all";
+        sFilterSort = "default";
+        sFilterCabinet = "all";
+        sFilterOnlyUninstalled = false;
+        sFilterOnlyWithPv = false;
+    }
+
+    private static boolean hasAnyLocalFilterOrSort() {
+        return !"all".equals(sFilterDiff)
+                || !"all".equals(sFilterCabinet)
+                || sFilterOnlyUninstalled
+                || sFilterOnlyWithPv
+                || "lv_desc".equals(sFilterSort)
+                || "lv_asc".equals(sFilterSort)
+                || "title".equals(sFilterSort);
+    }
+
+    private static double parseNumericLevel(String lv) {
+        if (lv == null) return -1.0;
+        String s = lv.trim();
+        if (s.isEmpty()) return -1.0;
+        boolean plus = s.contains("+");
+        Matcher m = Pattern.compile("(\\d+(?:\\.\\d+)?)").matcher(s);
+        if (!m.find()) return -1.0;
+        try {
+            double v = Double.parseDouble(m.group(1));
+            if (plus && Math.floor(v) == v) v += 0.7;
+            return v;
+        } catch (NumberFormatException ex) {
+            return -1.0;
+        }
+    }
+
+    private static double maxDifficultyOf(ChartEntry e) {
+        double best = -1.0;
+        for (String lv : e.levels) {
+            double v = parseNumericLevel(lv);
+            if (v > best) best = v;
+        }
+        return best;
+    }
+
+    private static boolean matchesDiffBucket(ChartEntry e, String bucket) {
+        if ("all".equals(bucket)) return true;
+        if ("utage".equals(bucket)) {
+            if (e.levels.size() >= 7 && e.levels.get(6) != null && !e.levels.get(6).isEmpty()) return true;
+            for (String lv : e.levels) {
+                if (lv != null && (lv.contains("?") || lv.contains("宴"))) return true;
+            }
+            return false;
+        }
+        for (int i = 0; i < e.levels.size(); i++) {
+            String lv = e.levels.get(i);
+            double v = parseNumericLevel(lv);
+            if (v < 0) continue;
+            if ("le11".equals(bucket) && v <= 11.99) return true;
+            if ("12".equals(bucket) && v >= 12.0 && v < 13.0) return true;
+            if ("13".equals(bucket) && v >= 13.0 && v < 13.6) return true;
+            if ("13p".equals(bucket) && v >= 13.6 && v < 14.0) return true;
+            if ("14".equals(bucket) && v >= 14.0 && v < 14.6) return true;
+            if ("14p".equals(bucket) && v >= 14.6 && v < 15.0) return true;
+            if ("15p".equals(bucket) && v >= 15.0) return true;
+        }
+        return false;
+    }
+
+    private static boolean isChartInstalledOnDisk(ChartEntry e) {
+        try {
+            Activity act = WebViewSessionEngine.getUnityActivity();
+            if (act == null) return false;
+            String nativeDir = SpacePluginBridge.nativeGetLevelsDirectory();
+            File root = (nativeDir != null && !nativeDir.trim().isEmpty())
+                    ? new File(nativeDir.trim())
+                    : new File(act.getExternalFilesDir(null), "levels");
+            return new File(root, buildCleanFolderName(e)).isDirectory();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean matchesAllFilters(ChartEntry e) {
+        if (!matchesDiffBucket(e, sFilterDiff)) return false;
+        if (!"all".equals(sFilterCabinet)) {
+            String cab = e.cabinet != null ? e.cabinet.toLowerCase(Locale.ROOT) : "";
+            if ("dx".equals(sFilterCabinet) && !cab.contains("dx")) return false;
+            if ("std".equals(sFilterCabinet) && !cab.contains("std") && !cab.contains("standard")) return false;
+        }
+        if (sFilterOnlyWithPv && "saop".equals(e.source) && !e.hasPv) {
+            // Check specs if loaded
+            JSONObject sp = SAOP_SPECS_BY_SLUG.get(e.upstreamId);
+            if (sp != null && sp.optJSONArray("files") != null) {
+                JSONArray fs = sp.optJSONArray("files");
+                for (int i = 0; i < fs.length(); i++) {
+                    JSONObject fo = fs.optJSONObject(i);
+                    if (fo != null && fo.optString("name", "").toLowerCase(Locale.ROOT).endsWith(".mp4")) {
+                        e.hasPv = true;
+                        break;
+                    }
+                }
+            }
+            if (!e.hasPv) return false;
+        }
+        if (sFilterOnlyUninstalled && isChartInstalledOnDisk(e)) return false;
+        return true;
+    }
+
+    private static List<ChartEntry> applyFiltersAndSort(List<ChartEntry> src) {
+        List<ChartEntry> out = new ArrayList<>();
+        for (ChartEntry e : src) {
+            if (matchesAllFilters(e)) out.add(e);
+        }
+        final String sm = sFilterSort;
+        if ("lv_desc".equals(sm)) {
+            Collections.sort(out, new java.util.Comparator<ChartEntry>() {
+                @Override
+                public int compare(ChartEntry a, ChartEntry b) {
+                    return Double.compare(maxDifficultyOf(b), maxDifficultyOf(a));
+                }
+            });
+        } else if ("lv_asc".equals(sm)) {
+            Collections.sort(out, new java.util.Comparator<ChartEntry>() {
+                @Override
+                public int compare(ChartEntry a, ChartEntry b) {
+                    double da = maxDifficultyOf(a);
+                    double db = maxDifficultyOf(b);
+                    if (da < 0) da = 999;
+                    if (db < 0) db = 999;
+                    return Double.compare(da, db);
+                }
+            });
+        } else if ("title".equals(sm)) {
+            Collections.sort(out, new java.util.Comparator<ChartEntry>() {
+                @Override
+                public int compare(ChartEntry a, ChartEntry b) {
+                    String ta = a.title != null ? a.title : "";
+                    String tb = b.title != null ? b.title : "";
+                    return ta.compareToIgnoreCase(tb);
+                }
+            });
+        }
+        return out;
     }
 
     private static final class SearchPageResult {
@@ -312,6 +484,9 @@ public final class LocalSpaceServer {
             }
             resp.put("count", res.totalCount);
             resp.put("levels", arr);
+            int curPage1 = (offset / limit) + 1;
+            int totalPages = Math.max(1, (res.totalCount + limit - 1) / limit);
+            SpaceFilterBar.updatePageInfo(mode, curPage1, totalPages, res.totalCount);
             sendJson(out, 200, resp.toString());
             return;
         }
@@ -410,7 +585,8 @@ public final class LocalSpaceServer {
     //    GET /api3/api/maichart/list?sort=&page={page}&search={encodeURIComponent(kw)}
     // =========================================================================
     private static List<ChartEntry> fetchMajdataUpstreamPage(String kw, int majPage) {
-        String cacheKey = kw.toLowerCase(Locale.ROOT) + "#" + majPage;
+        String majSort = "hot".equals(sFilterSort) ? "like" : "";
+        String cacheKey = kw.toLowerCase(Locale.ROOT) + "#" + majSort + "#" + majPage;
         CachedMajPage cached = MAJ_PAGE_CACHE.get(cacheKey);
         if (cached != null && (System.currentTimeMillis() - cached.fetchedAtMs) < 60_000L) {
             return cached.items;
@@ -418,7 +594,7 @@ public final class LocalSpaceServer {
 
         List<ChartEntry> list = new ArrayList<>();
         try {
-            String url = "https://majdata.net/api3/api/maichart/list?sort=&page=" + majPage
+            String url = "https://majdata.net/api3/api/maichart/list?sort=" + majSort + "&page=" + majPage
                     + "&search=" + URLEncoder.encode(kw, "UTF-8");
             WebViewSessionEngine.FetchResult fr = WebViewSessionEngine.fetch(
                     WebViewSessionEngine.ORIGIN_MAJDATA, url, 18, true);
@@ -487,6 +663,21 @@ public final class LocalSpaceServer {
     }
 
     private static SearchPageResult searchMajdataExact(String kw, int offset, int limit) {
+        if (hasAnyLocalFilterOrSort()) {
+            // Pull up to 3 upstream pages (90 charts) so difficulty/uninstalled/sort filters give full pages
+            List<ChartEntry> pool = new ArrayList<>();
+            int basePage = Math.max(0, (offset / Math.max(10, sMajPageSize)));
+            for (int p = 0; p < 3; p++) {
+                List<ChartEntry> pg = fetchMajdataUpstreamPage(kw, p);
+                pool.addAll(pg);
+                if (pg.size() < Math.max(10, sMajPageSize)) break;
+            }
+            List<ChartEntry> filtered = applyFiltersAndSort(pool);
+            int total = filtered.size();
+            if (offset >= total) return new SearchPageResult(Collections.<ChartEntry>emptyList(), total);
+            return new SearchPageResult(filtered.subList(offset, Math.min(total, offset + limit)), total);
+        }
+
         int pageSize = Math.max(10, sMajPageSize);
         int majPage = offset / pageSize;
         int localStart = offset % pageSize;
@@ -619,7 +810,8 @@ public final class LocalSpaceServer {
                     e.title = item.optString("title", "SAOP #" + chartId);
                     e.artist = item.optString("artist", "Unknown");
                     e.uploader = "ADX 谱面资源";
-                    e.description = item.optString("version", "") + " | " + item.optString("cabinet", "") + " (#" + chartId + ")";
+                    e.cabinet = item.optString("cabinet", "");
+                    e.description = item.optString("version", "") + " | " + e.cabinet + " (#" + chartId + ")";
                     e.timestampMs = System.currentTimeMillis() - (idx * 10L);
 
                     JSONObject media = item.optJSONObject("media");
@@ -710,6 +902,11 @@ public final class LocalSpaceServer {
             }
         }
 
+        if (sFilterOnlyWithPv) {
+            ensureSaopSpecsLoaded();
+        }
+        matched = applyFiltersAndSort(matched);
+
         int total = matched.size();
         if (offset >= total) {
             return new SearchPageResult(Collections.<ChartEntry>emptyList(), total);
@@ -761,8 +958,6 @@ public final class LocalSpaceServer {
 
     // =========================================================================
     // 3. ADXC Community (adxc.saop.cc) — Official Community REST API
-    //    GET /api/v1/search?type=charts&q={kw} | /api/v1/discovery
-    //    POST /api/v1/download-plans {"publicIds": [id]}
     // =========================================================================
     private static SearchPageResult searchAdxcCommunity(String kw, int offset, int limit) {
         String cacheKey = kw.toLowerCase(Locale.ROOT);
@@ -773,91 +968,155 @@ public final class LocalSpaceServer {
         } else {
             list = new ArrayList<>();
             try {
-                String url = kw.isEmpty()
-                        ? "https://adxc.saop.cc/api/v1/discovery"
-                        : ("https://adxc.saop.cc/api/v1/search?type=charts&q=" + URLEncoder.encode(kw, "UTF-8"));
-                WebViewSessionEngine.FetchResult fr = WebViewSessionEngine.fetch(
-                        WebViewSessionEngine.ORIGIN_ADXC, url, 18, true);
-                if (!fr.challengeDetected && fr.status == 200 && fr.body.length > 10) {
-                    JSONObject root = new JSONObject(fr.bodyAsUtf8().trim());
-                    JSONArray items = extractAdxcChartsArray(root);
-                    for (int i = 0; i < items.length(); i++) {
-                        JSONObject ch = items.optJSONObject(i);
-                        if (ch == null) continue;
-                        String pubId = ch.optString("publicId", ch.optString("id", "")).trim();
-                        if (pubId.isEmpty()) continue;
-
-                        ChartEntry e = new ChartEntry();
-                        e.source = "adxc";
-                        e.upstreamId = pubId;
-                        e.levelId = deterministicId("adxc", pubId);
-                        e.title = ch.optString("title", "ADXC #" + pubId);
-                        e.artist = ch.optString("artist", "Unknown");
-                        JSONObject author = ch.optJSONObject("author");
-                        e.uploader = author != null ? author.optString("name", "ADXC") : "ADXC";
-                        e.designer = e.uploader;
-                        e.description = "[adxc.saop.cc] #" + pubId + " " + ch.optString("description", "");
-                        e.timestampMs = System.currentTimeMillis() - (i * 1000L);
-                        e.coverUrl = "https://adxc.saop.cc/api/v1/charts/" + pubId + "/cover";
-                        e.fullCoverUrl = e.coverUrl;
-
-                        String[] lvSlots = new String[]{"", "", "", "", "", "", ""};
-                        JSONObject summary = ch.optJSONObject("summary");
-                        if (summary != null) {
-                            JSONArray diffs = summary.optJSONArray("difficulties");
-                            if (diffs != null) {
-                                for (int d = 0; d < diffs.length(); d++) {
-                                    JSONObject dj = diffs.optJSONObject(d);
-                                    if (dj == null) continue;
-                                    int slot = dj.optInt("difficulty", d + 1);
-                                    if (slot >= 1 && slot <= 7) {
-                                        lvSlots[slot - 1] = dj.optString("level", "").trim();
-                                    }
-                                    String des = dj.optString("designer", "").trim();
-                                    if (!des.isEmpty()) e.designer = des;
-                                }
-                            }
+                String[] candidateUrls = kw.isEmpty()
+                        ? new String[]{
+                            "https://adxc.saop.cc/api/v1/charts?page=1&limit=30",
+                            "https://adxc.saop.cc/api/v1/charts",
+                            "https://adxc.saop.cc/api/v1/discovery"
                         }
-                        Collections.addAll(e.levels, lvSlots);
-                        e.tags.add("adxc");
-                        CHART_CACHE.put(e.levelId, e);
-                        list.add(e);
+                        : new String[]{
+                            "https://adxc.saop.cc/api/v1/charts?q=" + URLEncoder.encode(kw, "UTF-8") + "&limit=30",
+                            "https://adxc.saop.cc/api/v1/search?q=" + URLEncoder.encode(kw, "UTF-8"),
+                            "https://adxc.saop.cc/api/v1/search?type=charts&q=" + URLEncoder.encode(kw, "UTF-8")
+                        };
+
+                JSONArray items = new JSONArray();
+                for (String url : candidateUrls) {
+                    WebViewSessionEngine.FetchResult fr = WebViewSessionEngine.fetch(
+                            WebViewSessionEngine.ORIGIN_ADXC, url, 18, true);
+                    String rawBody = fr.bodyAsUtf8().trim();
+                    Log.i(TAG, "ADXC probe " + url + " -> status=" + fr.status + " len=" + fr.body.length
+                            + " head=" + (rawBody.length() > 1100 ? rawBody.substring(0, 1100) : rawBody));
+                    if (fr.challengeDetected) break;
+                    if (fr.status != 200 || rawBody.length() < 2) continue;
+                    JSONArray extracted = null;
+                    if (rawBody.startsWith("[")) {
+                        extracted = new JSONArray(rawBody);
+                    } else if (rawBody.startsWith("{")) {
+                        extracted = extractAdxcChartsArray(new JSONObject(rawBody));
                     }
-                    ADXC_CACHE.put(cacheKey, new CachedMajPage(list));
-                    Log.i(TAG, "ADXC fetched kw='" + kw + "' -> " + list.size() + " charts");
-                } else {
-                    Log.w(TAG, "ADXC search status=" + fr.status + " cf=" + fr.challengeDetected + " err=" + fr.error);
+                    if (extracted != null && extracted.length() > 0) {
+                        items = extracted;
+                        break;
+                    }
                 }
+
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject ch = items.optJSONObject(i);
+                    if (ch == null) continue;
+                    String pubId = ch.optString("publicId", ch.optString("chartId", ch.optString("slug", ch.optString("id", "")))).trim();
+                    if (pubId.isEmpty()) continue;
+
+                    ChartEntry e = new ChartEntry();
+                    e.source = "adxc";
+                    e.upstreamId = pubId;
+                    e.levelId = deterministicId("adxc", pubId);
+                    e.title = ch.optString("title", ch.optString("name", "ADXC #" + pubId));
+                    e.artist = ch.optString("artist", "Unknown");
+                    JSONObject author = ch.optJSONObject("author");
+                    if (author == null) author = ch.optJSONObject("uploader");
+                    e.uploader = author != null
+                            ? author.optString("name", author.optString("displayName", author.optString("username", "ADXC")))
+                            : ch.optString("authorName", "ADXC");
+                    e.designer = ch.optString("designer", e.uploader);
+                    e.description = "[adxc.saop.cc] #" + pubId + " " + ch.optString("description", "");
+                    e.timestampMs = System.currentTimeMillis() - (i * 1000L);
+                    String cov = ch.optString("coverUrl", ch.optString("jacketUrl", ""));
+                    JSONObject summary = ch.optJSONObject("summary");
+                    if (cov.isEmpty() && summary != null) {
+                        JSONObject covObj = summary.optJSONObject("cover");
+                        if (covObj != null) {
+                            cov = covObj.optString("url", covObj.optString("cdnUrl", covObj.optString("thumbUrl", "")));
+                        }
+                        if (cov.isEmpty()) cov = summary.optString("coverUrl", "");
+                    }
+                    if (cov.isEmpty()) {
+                        String verId = ch.optString("versionId", "").trim();
+                        if (!verId.isEmpty()) {
+                            cov = "https://adxc.saop.cc/api/v1/charts/" + pubId + "/cover?v=" + verId;
+                        } else {
+                            cov = "https://adxc.saop.cc/api/v1/charts/" + pubId + "/cover";
+                        }
+                    } else if (cov.startsWith("/")) {
+                        cov = "https://adxc.saop.cc" + cov;
+                    }
+                    e.coverUrl = cov;
+                    e.fullCoverUrl = cov;
+
+                    String[] lvSlots = new String[]{"", "", "", "", "", "", ""};
+                    JSONArray diffs = ch.optJSONArray("difficulties");
+                    if (diffs == null && summary != null) {
+                        diffs = summary.optJSONArray("difficulties");
+                    }
+                    if (diffs != null) {
+                        for (int d = 0; d < diffs.length(); d++) {
+                            JSONObject dj = diffs.optJSONObject(d);
+                            if (dj == null) continue;
+                            int slot = dj.optInt("difficulty", dj.optInt("slot", d + 1));
+                            if (slot >= 1 && slot <= 7) {
+                                lvSlots[slot - 1] = dj.optString("level", dj.optString("value", "")).trim();
+                            }
+                            String des = dj.optString("designer", "").trim();
+                            if (!des.isEmpty()) e.designer = des;
+                        }
+                    }
+                    Collections.addAll(e.levels, lvSlots);
+                    e.tags.add("adxc");
+                    CHART_CACHE.put(e.levelId, e);
+                    list.add(e);
+                }
+                if (!list.isEmpty()) {
+                    ADXC_CACHE.put(cacheKey, new CachedMajPage(list));
+                }
+                Log.i(TAG, "ADXC fetched kw='" + kw + "' -> " + list.size() + " charts");
             } catch (Throwable t) {
                 Log.e(TAG, "searchAdxcCommunity error", t);
             }
         }
 
-        int total = list.size();
+        List<ChartEntry> filtered = applyFiltersAndSort(list);
+        int total = filtered.size();
         if (offset >= total) return new SearchPageResult(Collections.<ChartEntry>emptyList(), total);
-        return new SearchPageResult(list.subList(offset, Math.min(total, offset + limit)), total);
+        return new SearchPageResult(filtered.subList(offset, Math.min(total, offset + limit)), total);
+    }
+
+    private static boolean isAdxcChartObject(JSONObject o) {
+        if (o == null) return false;
+        return o.has("publicId") || o.has("difficulties") || o.has("summary")
+                || o.has("chartId") || o.has("artist") || o.has("bpm");
     }
 
     private static JSONArray extractAdxcChartsArray(JSONObject root) {
-        if (root.optJSONArray("items") != null) return root.optJSONArray("items");
-        JSONObject chartsObj = root.optJSONObject("charts");
-        if (chartsObj != null && chartsObj.optJSONArray("items") != null) return chartsObj.optJSONArray("items");
-        if (root.optJSONArray("recent") != null) return root.optJSONArray("recent");
-        if (root.optJSONArray("featured") != null) return root.optJSONArray("featured");
-        if (root.optJSONArray("latest") != null) return root.optJSONArray("latest");
-        // Scan top-level arrays for PublicChartDto objects
+        String[] directKeys = {"charts", "latestCharts", "recentCharts", "trendingCharts", "items", "data", "results"};
+        for (String dk : directKeys) {
+            Object v = root.opt(dk);
+            if (v instanceof JSONArray) {
+                JSONArray arr = (JSONArray) v;
+                if (arr.length() > 0 && isAdxcChartObject(arr.optJSONObject(0))) return arr;
+            } else if (v instanceof JSONObject) {
+                JSONObject sub = (JSONObject) v;
+                for (String sk : new String[]{"items", "charts", "list", "rows", "data"}) {
+                    JSONArray arr = sub.optJSONArray(sk);
+                    if (arr != null && arr.length() > 0 && isAdxcChartObject(arr.optJSONObject(0))) return arr;
+                }
+            }
+        }
+        // Fallback: scan any nested array whose elements look like real chart objects (never playlists/packs!)
         Iterator<String> it = root.keys();
         while (it.hasNext()) {
             String k = it.next();
             Object v = root.opt(k);
             if (v instanceof JSONArray && ((JSONArray) v).length() > 0) {
-                JSONObject first = ((JSONArray) v).optJSONObject(0);
-                if (first != null && (first.has("publicId") || first.has("summary"))) {
-                    return (JSONArray) v;
-                }
+                if (isAdxcChartObject(((JSONArray) v).optJSONObject(0))) return (JSONArray) v;
             } else if (v instanceof JSONObject) {
-                JSONArray nested = ((JSONObject) v).optJSONArray("items");
-                if (nested != null && nested.length() > 0) return nested;
+                JSONObject sub = (JSONObject) v;
+                Iterator<String> it2 = sub.keys();
+                while (it2.hasNext()) {
+                    Object v2 = sub.opt(it2.next());
+                    if (v2 instanceof JSONArray && ((JSONArray) v2).length() > 0) {
+                        if (isAdxcChartObject(((JSONArray) v2).optJSONObject(0))) return (JSONArray) v2;
+                    }
+                }
             }
         }
         return new JSONArray();
@@ -1215,6 +1474,24 @@ public final class LocalSpaceServer {
         };
     }
 
+    private static byte[] fetchAdxcAssetWithProgress(
+            String url, int timeoutSec, WebViewSessionEngine.ByteProgressListener pl) {
+        WebViewSessionEngine.FetchResult fr = WebViewSessionEngine.fetchBinaryWithProgress(
+                WebViewSessionEngine.ORIGIN_ADXC, url, timeoutSec, false, pl);
+        if (fr.status == 200 && fr.body.length > 0 && !fr.challengeDetected) {
+            return fr.body;
+        }
+        if (url.contains("astrodx-charts.saop.cc")) {
+            String mirror = url.replace("astrodx-charts.saop.cc", "astrodx-charts-b2.saop.cc");
+            WebViewSessionEngine.FetchResult fr2 = WebViewSessionEngine.fetchBinaryWithProgress(
+                    WebViewSessionEngine.ORIGIN_ADXC, mirror, timeoutSec, false, pl);
+            if (fr2.status == 200 && fr2.body.length > 0 && !fr2.challengeDetected) {
+                return fr2.body;
+            }
+        }
+        return null;
+    }
+
     private static byte[] fetchSaopAssetWithMirrorProgress(
             String url, int timeoutSec, WebViewSessionEngine.ByteProgressListener pl) {
         WebViewSessionEngine.FetchResult fr = WebViewSessionEngine.fetchBinaryWithProgress(
@@ -1346,22 +1623,86 @@ public final class LocalSpaceServer {
 
             if ("adxc".equals(e.source)) {
                 if (cb != null) cb.onProgress(10, "正在请求 ADXC 下载计划...");
+                String dlUrl = "";
+                JSONArray planFiles = null;
                 String body = "{\"publicIds\":[\"" + e.upstreamId + "\"]}";
                 WebViewSessionEngine.FetchResult planRes = WebViewSessionEngine.postJson(
                         WebViewSessionEngine.ORIGIN_ADXC, "https://adxc.saop.cc/api/v1/download-plans", body, 20, true);
-                if (planRes.status != 200 || planRes.body.length == 0) return false;
-                JSONObject planJson = new JSONObject(planRes.bodyAsUtf8().trim());
-                JSONArray items = planJson.optJSONArray("items");
-                if (items == null || items.length() == 0) return false;
-                JSONObject item = items.optJSONObject(0);
-                String dlUrl = item.optString("cdnUrl", item.optString("url", ""));
+                String planTxt = planRes.bodyAsUtf8().trim();
+                Log.i(TAG, "ADXC download-plans(" + e.upstreamId + ") status=" + planRes.status
+                        + " body=" + (planTxt.length() > 1400 ? planTxt.substring(0, 1400) : planTxt));
+                if (planRes.status == 200 && planTxt.startsWith("{")) {
+                    JSONObject planJson = new JSONObject(planTxt);
+                    JSONArray items = planJson.optJSONArray("items");
+                    if (items == null) items = planJson.optJSONArray("plans");
+                    if (items != null && items.length() > 0) {
+                        JSONObject item = items.optJSONObject(0);
+                        if (item != null) {
+                            planFiles = item.optJSONArray("files");
+                            dlUrl = item.optString("cdnUrl", item.optString("downloadUrl",
+                                    item.optString("archiveUrl", item.optString("url", ""))));
+                        }
+                    }
+                    if (dlUrl.isEmpty()) {
+                        dlUrl = planJson.optString("cdnUrl", planJson.optString("downloadUrl", planJson.optString("url", "")));
+                    }
+                }
+
+                // Prefer direct per-file download from download-plans items[0].files[] (matches ADXC v1 CDN layout!)
+                if (planFiles != null && planFiles.length() > 0) {
+                    byte[] maidataBytes = null;
+                    byte[] trackBytes = null;
+                    byte[] coverBytes = null;
+                    byte[] pvBytes = null;
+                    int trackEnd = withVideo ? 60 : 80;
+                    for (int i = 0; i < planFiles.length(); i++) {
+                        JSONObject fo = planFiles.optJSONObject(i);
+                        if (fo == null) continue;
+                        String fpath = fo.optString("name", fo.optString("path", "")).toLowerCase(Locale.ROOT);
+                        String furl = fo.optString("cdnUrl", fo.optString("url", fo.optString("downloadUrl", "")));
+                        if (furl.startsWith("/")) furl = "https://adxc.saop.cc" + furl;
+                        if (furl.isEmpty()) continue;
+
+                        if (fpath.endsWith("maidata.txt") && maidataBytes == null) {
+                            if (cb != null) cb.onProgress(14, "正在下载 ADXC 谱面 (maidata.txt)...");
+                            maidataBytes = fetchAdxcAssetWithProgress(furl, 25, makeRangeProgress(cb, 14, 22, "正在下载 ADXC 谱面"));
+                        } else if ((fpath.endsWith(".mp3") || fpath.endsWith(".ogg") || fpath.endsWith(".wav")
+                                || fpath.endsWith(".flac") || fpath.endsWith(".opus")) && trackBytes == null) {
+                            if (cb != null) cb.onProgress(24, "正在下载 ADXC 音频...");
+                            trackBytes = fetchAdxcAssetWithProgress(furl, 90, makeRangeProgress(cb, 24, trackEnd, "正在下载 ADXC 音频"));
+                        } else if ((fpath.endsWith(".png") || fpath.endsWith(".jpg") || fpath.endsWith(".jpeg")) && coverBytes == null) {
+                            if (cb != null) cb.onProgress(trackEnd + 2, "正在下载 ADXC 曲绘...");
+                            coverBytes = fetchAdxcAssetWithProgress(furl, 25, makeRangeProgress(cb, trackEnd + 2, trackEnd + 10, "正在下载 ADXC 曲绘"));
+                        } else if (withVideo && fpath.endsWith(".mp4") && pvBytes == null) {
+                            if (cb != null) cb.onProgress(70, "正在下载 ADXC PV 视频...");
+                            pvBytes = fetchAdxcAssetWithProgress(furl, 150, makeRangeProgress(cb, 70, 90, "正在下载 ADXC PV 视频"));
+                        }
+                    }
+                    if (isValidMaidataBytes(maidataBytes) && isValidAudioBytes(trackBytes)) {
+                        writeFileBytes(new File(destDir, "maidata.txt"), cleanMaidataBytes(maidataBytes, e));
+                        writeFileBytes(new File(destDir, "track" + detectTrackExt(trackBytes)), trackBytes);
+                        if (coverBytes != null && coverBytes.length > 64) {
+                            String covExt = detectImageMime(coverBytes).equals("image/png") ? ".png" : ".jpg";
+                            writeFileBytes(new File(destDir, "bg" + covExt), coverBytes);
+                        }
+                        if (pvBytes != null && pvBytes.length > 4096) {
+                            writeFileBytes(new File(destDir, "pv.mp4"), pvBytes);
+                        }
+                        return true;
+                    }
+                }
+
+                if (dlUrl.isEmpty()) {
+                    dlUrl = "https://adxc.saop.cc/api/v1/charts/" + e.upstreamId + "/download";
+                }
                 if (dlUrl.startsWith("/")) dlUrl = "https://adxc.saop.cc" + dlUrl;
-                if (dlUrl.isEmpty()) return false;
 
                 if (cb != null) cb.onProgress(16, "正在下载 ADXC 谱面包...");
                 WebViewSessionEngine.FetchResult rawZip = WebViewSessionEngine.fetchBinaryWithProgress(
                         WebViewSessionEngine.ORIGIN_ADXC, dlUrl, 90, false,
                         makeRangeProgress(cb, 16, 82, "正在下载 ADXC 谱面包"));
+                Log.i(TAG, "ADXC archive download(" + dlUrl + ") status=" + rawZip.status + " len=" + rawZip.body.length
+                        + " body=" + (rawZip.body.length < 300 ? rawZip.bodyAsUtf8() : "<bin>"));
                 if (rawZip.status != 200 || rawZip.body.length <= 64) return false;
 
                 if (cb != null) cb.onProgress(84, "正在解压谱面文件...");
