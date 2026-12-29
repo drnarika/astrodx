@@ -127,7 +127,7 @@ public final class ChartDetailDialog {
         return f;
     }
 
-    private static File findInstalledFolder(Activity act, LocalSpaceServer.ChartDetailInfo info) {
+    public static File findInstalledFolder(Activity act, LocalSpaceServer.ChartDetailInfo info) {
         File levels = getLevelsRoot(act);
         File clean = new File(levels, info.folderName);
         if (clean.isDirectory()) return clean;
@@ -539,7 +539,7 @@ public final class ChartDetailDialog {
      *
      * @return "" on success, or human-readable error message on failure.
      */
-    private static String downloadExtractAndInstall(
+    public static String downloadExtractAndInstall(
             Activity act,
             LocalSpaceServer.ChartDetailInfo info,
             boolean withVideo,

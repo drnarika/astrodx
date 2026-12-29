@@ -219,4 +219,13 @@ bool PatchReturnTrue(void* target) {
     return true;
 }
 
+bool PatchU32(void* target, uint32_t insn) {
+    if (!target || !MakeWritableExec(target, 4)) {
+        return false;
+    }
+    *reinterpret_cast<uint32_t*>(target) = insn;
+    __builtin___clear_cache(reinterpret_cast<char*>(target), reinterpret_cast<char*>(target) + 4);
+    return true;
+}
+
 } // namespace adx_hook

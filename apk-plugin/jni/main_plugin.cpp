@@ -54,6 +54,7 @@ using fn_assembly_get_image = void* (*)(void*);
 using fn_image_get_name = const char* (*)(void*);
 using fn_class_from_name = void* (*)(void*, const char*, const char*);
 using fn_class_get_parent = void* (*)(void*);
+using fn_class_get_nested_types = void* (*)(void*, void**);
 using fn_class_get_fields = void* (*)(void*, void**);
 using fn_field_get_name = const char* (*)(void*);
 using fn_field_get_type = void* (*)(void*);
@@ -79,6 +80,7 @@ struct Il2CppApi {
     fn_image_get_name image_get_name = nullptr;
     fn_class_from_name class_from_name = nullptr;
     fn_class_get_parent class_get_parent = nullptr;
+    fn_class_get_nested_types class_get_nested_types = nullptr;
     fn_class_get_fields class_get_fields = nullptr;
     fn_field_get_name field_get_name = nullptr;
     fn_field_get_type field_get_type = nullptr;
@@ -1476,6 +1478,7 @@ bool LoadIl2CppSymbols(void* handle) {
     LOAD_SYM(image_get_name, "il2cpp_image_get_name");
     LOAD_SYM(class_from_name, "il2cpp_class_from_name");
     g_il2cpp.class_get_parent = reinterpret_cast<fn_class_get_parent>(dlsym(handle, "il2cpp_class_get_parent"));
+    g_il2cpp.class_get_nested_types = reinterpret_cast<fn_class_get_nested_types>(dlsym(handle, "il2cpp_class_get_nested_types"));
     g_il2cpp.class_get_fields = reinterpret_cast<fn_class_get_fields>(dlsym(handle, "il2cpp_class_get_fields"));
     g_il2cpp.field_get_name = reinterpret_cast<fn_field_get_name>(dlsym(handle, "il2cpp_field_get_name"));
     g_il2cpp.field_get_type = reinterpret_cast<fn_field_get_type>(dlsym(handle, "il2cpp_field_get_type"));
@@ -1704,6 +1707,38 @@ void PluginInitThread() {
             adx_hook::InstallInlineHook(get_code(g_mi_lvl_on_process_query),
                                         reinterpret_cast<void*>(&Hook_LevelDiscovery_OnProcessQuery),
                                         reinterpret_cast<void**>(&g_orig_lvl_on_query));
+        }
+
+        // Patch SpaceLevelDiscoveryScreen.<SearchLevels>d__13::MoveNext hardcoded page size 10 -> 25 (5x5 full-screen grid!)
+        if (g_il2cpp.class_get_nested_types && g_il2cpp.class_get_name) {
+            void* niter = nullptr;
+            while (void* nested = g_il2cpp.class_get_nested_types(g_cls_lvl_disc, &niter)) {
+                const char* nname = g_il2cpp.class_get_name(nested);
+                if (nname && std::strstr(nname, "SearchLevels") != nullptr) {
+                    void* mi_mn = get_method(nested, "MoveNext", 0);
+                    auto* code = reinterpret_cast<uint32_t*>(get_code(mi_mn));
+                    if (code) {
+                        int lim_idx = -1, off_idx = -1, fdiv_idx = -1;
+                        for (int i = 0; i < 320; ++i) {
+                            if (lim_idx < 0 && code[i] == 0x52800148u) lim_idx = i; // mov w8, #0xa
+                            if (off_idx < 0 && i > 0 && code[i - 1] == 0x0b080908u && code[i] == 0x531f7908u) {
+                                off_idx = i; // add w8,w8,w8,lsl#2 ; lsl w8,w8,#1  (page * 10)
+                            }
+                            if (fdiv_idx < 0 && code[i] == 0x1e249001u) fdiv_idx = i; // fmov s1, #10.0
+                        }
+                        if (lim_idx >= 0 && off_idx >= 0 && fdiv_idx >= 0) {
+                            adx_hook::PatchU32(&code[lim_idx], 0x52800328u);  // mov w8, #25
+                            adx_hook::PatchU32(&code[off_idx], 0x0b080908u);  // add w8,w8,w8,lsl#2 -> page * 25
+                            adx_hook::PatchU32(&code[fdiv_idx], 0x1e273001u); // fmov s1, #25.0
+                            LOGI("Patched SpaceLevelDiscoveryScreen page size 10 -> 25 (5x5 full-screen grid)!");
+                        } else {
+                            LOGW("SearchLevels MoveNext page-size pattern not found (lim=%d off=%d fdiv=%d)",
+                                 lim_idx, off_idx, fdiv_idx);
+                        }
+                    }
+                    break;
+                }
+            }
         }
     }
     g_cls_pl_disc = get_class("AstroDX.Runtime.dll", "AstroDX.Hub.Space.PlaylistDiscovery", "SpacePlaylistDiscoveryScreen");

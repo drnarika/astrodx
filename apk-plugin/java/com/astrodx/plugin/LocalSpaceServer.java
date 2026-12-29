@@ -313,6 +313,114 @@ public final class LocalSpaceServer {
     // Track last keyword per source mode so if AstroDX forgets to reset offset on new keyword, we handle it gracefully
     private static final Map<String, String> LAST_KW_BY_MODE = new ConcurrentHashMap<>();
 
+    // Track last displayed page's levelIds so BatchDownloadDialog can offer 1-tap multi-select on current page
+    private static volatile List<Integer> sLastPageLevelIds = Collections.emptyList();
+    private static volatile String sLastSearchMode = "majdata";
+
+    public static String getLastSearchMode() {
+        return sLastSearchMode;
+    }
+
+    public static List<ChartDetailInfo> getCurrentPageCharts() {
+        List<Integer> ids = sLastPageLevelIds;
+        List<ChartDetailInfo> out = new ArrayList<>();
+        if (ids == null) return out;
+        for (Integer id : ids) {
+            ChartDetailInfo info = getChartDetailInfo(id);
+            if (info != null) out.add(info);
+        }
+        return out;
+    }
+
+    /**
+     * Draws up to `count` random charts matching the user's chosen source, difficulty bucket,
+     * cabinet type, PV requirement, and uninstalled filter.
+     */
+    public static List<ChartDetailInfo> drawRandomCharts(
+            String sourceMode,
+            String diffBucket,
+            String cabinet,
+            boolean onlyWithPv,
+            boolean onlyUninstalled,
+            int count) {
+        String mode = (sourceMode == null || sourceMode.isEmpty() || "current".equals(sourceMode))
+                ? sLastSearchMode : sourceMode.toLowerCase(Locale.ROOT);
+        if ("official".equals(mode)) mode = "saop";
+
+        List<ChartEntry> pool = new ArrayList<>();
+        java.util.Random rng = new java.util.Random();
+
+        if ("saop".equals(mode) || "all".equals(mode)) {
+            if (onlyWithPv) ensureSaopSpecsLoaded();
+            pool.addAll(ensureSaopCatalogLoaded());
+        }
+        if ("majdata".equals(mode) || "all".equals(mode)) {
+            // Pick 3 distinct random Majdata pages across recent & deeper pages for true variety
+            int[] pages = new int[]{
+                    rng.nextInt(4),
+                    4 + rng.nextInt(14),
+                    18 + rng.nextInt(30)
+            };
+            for (int p : pages) {
+                List<ChartEntry> pg = fetchMajdataUpstreamPage("", p);
+                if (!pg.isEmpty()) pool.addAll(pg);
+            }
+            if (pool.isEmpty()) {
+                pool.addAll(fetchMajdataUpstreamPage("", 0));
+            }
+        }
+        if ("adxc".equals(mode) || "all".equals(mode)) {
+            SearchPageResult r = searchAdxcCommunity("", 0, 50);
+            pool.addAll(r.items);
+        }
+
+        // Deduplicate & apply the user's explicit random-draw criteria (independent of SpaceFilterBar state)
+        Map<Integer, ChartEntry> unique = new HashMap<>();
+        for (ChartEntry e : pool) {
+            if (e == null || unique.containsKey(e.levelId)) continue;
+            if (!matchesDiffBucket(e, diffBucket)) continue;
+            if (!"all".equals(cabinet)) {
+                String cab = e.cabinet != null ? e.cabinet.toLowerCase(Locale.ROOT) : "";
+                if ("dx".equals(cabinet) && !cab.contains("dx")) continue;
+                if ("std".equals(cabinet) && !cab.contains("std") && !cab.contains("standard")) continue;
+            }
+            if (onlyWithPv) {
+                if ("saop".equals(e.source)) {
+                    if (!e.hasPv) {
+                        JSONObject sp = SAOP_SPECS_BY_SLUG.get(e.upstreamId);
+                        if (sp != null && sp.optJSONArray("files") != null) {
+                            JSONArray fs = sp.optJSONArray("files");
+                            for (int i = 0; i < fs.length(); i++) {
+                                JSONObject fo = fs.optJSONObject(i);
+                                if (fo != null && fo.optString("name", "").toLowerCase(Locale.ROOT).endsWith(".mp4")) {
+                                    e.hasPv = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!e.hasPv) continue;
+                }
+            }
+            if (onlyUninstalled && isChartInstalledOnDisk(e)) continue;
+            unique.put(e.levelId, e);
+        }
+
+        List<ChartEntry> candidates = new ArrayList<>(unique.values());
+        Collections.shuffle(candidates, rng);
+
+        List<ChartDetailInfo> picked = new ArrayList<>();
+        int lim = Math.min(Math.max(1, count), candidates.size());
+        for (int i = 0; i < lim; i++) {
+            ChartDetailInfo info = getChartDetailInfo(candidates.get(i).levelId);
+            if (info != null) picked.add(info);
+        }
+        Log.i(TAG, "drawRandomCharts mode=" + mode + " diff=" + diffBucket + " cab=" + cabinet
+                + " pv=" + onlyWithPv + " uninst=" + onlyUninstalled + " -> " + picked.size()
+                + " / " + candidates.size() + " candidates");
+        return picked;
+    }
+
     public static synchronized void startOnce() {
         if (sStarted) return;
         sStarted = true;
@@ -479,9 +587,13 @@ public final class LocalSpaceServer {
 
             JSONObject resp = new JSONObject();
             JSONArray arr = new JSONArray();
+            List<Integer> pageIds = new ArrayList<>(res.items.size());
             for (ChartEntry e : res.items) {
                 arr.put(serializeLevelSnapshot(e, false));
+                pageIds.add(e.levelId);
             }
+            sLastSearchMode = mode;
+            sLastPageLevelIds = pageIds;
             resp.put("count", res.totalCount);
             resp.put("levels", arr);
             int curPage1 = (offset / limit) + 1;

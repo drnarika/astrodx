@@ -183,6 +183,24 @@ public final class SpaceFilterBar {
                 });
         row.addView(sExtraBtn);
 
+        // 4b. Batch Download & Random Gacha chips
+        Button batchBtn = makeChip(act, "📦 批量", Color.parseColor("#0F766E"), Color.parseColor("#2DD4BF"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        BatchDownloadDialog.showBatchPageModal(act);
+                    }
+                });
+        Button randomBtn = makeChip(act, "🎲 随机", Color.parseColor("#7C3AED"), Color.parseColor("#C084FC"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        BatchDownloadDialog.showRandomGachaModal(act);
+                    }
+                });
+        row.addView(batchBtn);
+        row.addView(randomBtn);
+
         // Visual divider
         View div = new View(act);
         div.setBackgroundColor(Color.parseColor("#334155"));

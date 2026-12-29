@@ -13,4 +13,7 @@ bool InstallInlineHook(void* target, void* replacement, void** out_original);
 // Replaces a zero-arg boolean function with `mov w0, #1; ret` (8 bytes).
 bool PatchReturnTrue(void* target);
 
+// Patches a single 32-bit ARM64 instruction word at `target` and flushes I-cache.
+bool PatchU32(void* target, uint32_t insn);
+
 } // namespace adx_hook
