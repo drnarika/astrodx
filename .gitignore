@@ -1,2 +1,14 @@
-# Macintosh index files
+# Local research & build artifacts (never commit binaries, keystores, or local workspaces)
+work/
+apk-plugin/build/
+apk-plugin/out/
+*.apk
+*.idsig
+*.7z
+*.jks
+*.keystore
+*.p12
+__pycache__/
+*.pyc
 .DS_Store
+Thumbs.db

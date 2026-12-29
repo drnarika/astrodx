@@ -1,0 +1,198 @@
+name: Build & Release Custom AstroDX APK (Nightly)
+
+on:
+  push:
+    branches:
+      - custom
+    paths:
+      - "apk-plugin/**"
+      - ".github/workflows/nightly-custom-apk.yml"
+  schedule:
+    # Daily nightly build at 18:00 UTC (02:00 UTC+8)
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      base_version:
+        description: "Upstream AstroDX version tag (without leading v)"
+        required: false
+        default: "2.2.0.0023"
+      base_apk_url:
+        description: "Direct URL to upstream base APK"
+        required: false
+        default: "https://github.com/2394425147/astrodx/releases/download/v2.2.0.0023/2.2.0.0023.apk"
+      package_name:
+        description: "Target Android applicationId / package name"
+        required: false
+        default: "com.Reflektone.AstroDX.narika.custom"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-custom-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      BASE_VERSION: ${{ inputs.base_version || '2.2.0.0023' }}
+      BASE_APK_URL: ${{ inputs.base_apk_url || 'https://github.com/2394425147/astrodx/releases/download/v2.2.0.0023/2.2.0.0023.apk' }}
+      TARGET_PACKAGE: ${{ inputs.package_name || 'com.Reflektone.AstroDX.narika.custom' }}
+
+    steps:
+      - name: Checkout custom branch
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure Android SDK, Build-Tools & NDK are available
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK}" >> "$GITHUB_ENV"
+          SDKMAN="${SDK}/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -d "${SDK}/platforms" ] || [ -z "$(ls -A "${SDK}/platforms" 2>/dev/null || true)" ]; then
+            yes | "${SDKMAN}" "platforms;android-35"
+          fi
+          if [ ! -d "${SDK}/build-tools" ] || [ -z "$(ls -A "${SDK}/build-tools" 2>/dev/null || true)" ]; then
+            yes | "${SDKMAN}" "build-tools;35.0.0"
+          fi
+
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}" ]; then
+            NDK_DIR="$(ls -d "${SDK}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}" ]; then
+            yes | "${SDKMAN}" "ndk;27.2.12479018"
+            NDK_DIR="${SDK}/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "Resolved SDK=${SDK}, NDK=${NDK_DIR}"
+
+      - name: Compute Nightly Version Metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          DATE_UTC="$(date -u +%Y%m%d)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          TAG="nightly-${DATE_UTC}-${SHORT_SHA}"
+          APK_NAME="AstroDX-${BASE_VERSION}-narika-custom-${TAG}.apk"
+          echo "date_utc=${DATE_UTC}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Download Upstream Base APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 --retry-delay 5 -o "${RUNNER_TEMP}/base.apk" "${BASE_APK_URL}"
+          ls -lh "${RUNNER_TEMP}/base.apk"
+          python3 -c "import zipfile; z=zipfile.ZipFile('${RUNNER_TEMP}/base.apk'); assert 'lib/arm64-v8a/libmain.so' in z.namelist(); print('Base APK validated:', len(z.namelist()), 'entries')"
+
+      - name: Prepare Release Keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64}" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is missing!"
+            exit 1
+          fi
+          printf '%s' "${KEYSTORE_B64}" | base64 -d > "${RUNNER_TEMP}/release.jks"
+          chmod 600 "${RUNNER_TEMP}/release.jks"
+
+      - name: Build, Patch, Align & Sign Custom APK
+        shell: bash
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/out"
+          python3 apk-plugin/build_and_patch_apk.py \
+            --base-apk "${RUNNER_TEMP}/base.apk" \
+            --out-apk "${RUNNER_TEMP}/out/${{ steps.meta.outputs.apk_name }}" \
+            --package-name "${TARGET_PACKAGE}" \
+            --build-dir "${RUNNER_TEMP}/plugin-build"
+
+      - name: Verify Package Name & Generate SHA256
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="${RUNNER_TEMP}/out/${{ steps.meta.outputs.apk_name }}"
+          AAPT2="$(ls -d "${ANDROID_HOME}/build-tools/"*/aapt2 | sort -V | tail -n 1)"
+          BADGING="$("${AAPT2}" dump badging "${APK_PATH}")"
+          echo "${BADGING}" | grep -E "package:|application-label:"
+          echo "${BADGING}" | grep -q "package: name='${TARGET_PACKAGE}'"
+          (cd "${RUNNER_TEMP}/out" && sha256sum "${{ steps.meta.outputs.apk_name }}" > "${{ steps.meta.outputs.apk_name }}.sha256")
+          cat "${RUNNER_TEMP}/out/${{ steps.meta.outputs.apk_name }}.sha256"
+
+      - name: Clean Temporary Keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/release.jks"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.tag }}
+          path: |
+            ${{ runner.temp }}/out/*.apk
+            ${{ runner.temp }}/out/*.sha256
+          retention-days: 14
+
+      - name: Publish GitHub Nightly Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          APK_PATH="${RUNNER_TEMP}/out/${{ steps.meta.outputs.apk_name }}"
+          SHA_PATH="${APK_PATH}.sha256"
+          SHA_VAL="$(awk '{print $1}' "${SHA_PATH}")"
+
+          cat > "${RUNNER_TEMP}/release_notes.md" <<EOF
+          ## AstroDX Custom Nightly (\`${TAG}\`)
+
+          - **Base Version**: \`v${BASE_VERSION}\`
+          - **Package Name**: \`${TARGET_PACKAGE}\` (installs side-by-side with stock AstroDX)
+          - **Commit**: \`${GITHUB_SHA}\`
+          - **SHA-256**: \`${SHA_VAL}\`
+
+          ### Included Features
+          - Native 60fps Space UI backed by embedded local adapter + per-origin WebView sessions (**Majdata.net**, **SAOP**, **ADXC**, **ALL Sources**, **Official**)
+          - On-demand human verification WebView dialog when Cloudflare challenges occur
+          - Rich Chart Detail modal with high-res cover, difficulty chips, remote metadata, optional PV/BGA download, and live byte-streaming progress/speed
+          - Clean ASCII-safe folder naming + automatic per-source native AstroDX Collections (\`Majdata.net\`, \`SAOP 谱库\`, \`ADXC 社区\`)
+          - Local install detection with **Force Overwrite Update** and **Delete**
+          - 3-step Audio + Visual Offset Calibration Wizard in Settings with instant live UI refresh
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${APK_PATH}" "${SHA_PATH}" --clobber
+            gh release edit "${TAG}" --notes-file "${RUNNER_TEMP}/release_notes.md"
+          else
+            gh release create "${TAG}" "${APK_PATH}" "${SHA_PATH}" \
+              --title "AstroDX Custom Nightly (${TAG})" \
+              --notes-file "${RUNNER_TEMP}/release_notes.md" \
+              --prerelease \
+              --target "${GITHUB_SHA}"
+          fi
