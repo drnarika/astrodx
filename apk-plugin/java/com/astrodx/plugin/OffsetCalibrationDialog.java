@@ -95,11 +95,12 @@ public final class OffsetCalibrationDialog {
                                 showWizard(curMusicMs, curJudgeMs);
                             }
                         });
+                        int[] safe = ImmersiveUiHelper.getSafeInsetsPx(decor);
                         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                         lp.gravity = Gravity.BOTTOM | Gravity.START;
-                        lp.leftMargin = dp(act, 22);
-                        lp.bottomMargin = dp(act, 48);
+                        lp.leftMargin = dp(act, 22) + safe[0];
+                        lp.bottomMargin = dp(act, 48) + safe[3];
                         decor.addView(btn, lp);
                         sSettingsFloatingBtn = btn;
                     }
@@ -231,15 +232,12 @@ public final class OffsetCalibrationDialog {
             dialog = new Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
             dialog.setOwnerActivity(act);
             dialog.setCancelable(true);
-            Window w = dialog.getWindow();
-            if (w != null) {
-                w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-            }
+            ImmersiveUiHelper.prepareImmersiveWindow(dialog);
 
             LinearLayout root = new LinearLayout(act);
             root.setOrientation(LinearLayout.VERTICAL);
             root.setBackgroundColor(Color.parseColor("#0B101B"));
-            root.setPadding(dp(act, 16), dp(act, 10), dp(act, 16), dp(act, 10));
+            ImmersiveUiHelper.applySafeAreaPadding(root, 16, 12, 16, 20);
 
             // --- TOP HEADER ---
             LinearLayout top = new LinearLayout(act);
@@ -417,7 +415,7 @@ public final class OffsetCalibrationDialog {
             visualStartNano = System.nanoTime();
             startAudioMetronome();
             Choreographer.getInstance().postFrameCallback(this);
-            dialog.show();
+            ImmersiveUiHelper.showImmersive(dialog, false);
         }
 
         void stopAndDismiss() {

@@ -87,13 +87,20 @@ jobs:
         run: |
           set -euo pipefail
           DATE_UTC="$(date -u +%Y%m%d)"
+          YYMMDD="$(date -u +%y%m%d)"
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
           TAG="nightly-${DATE_UTC}-${SHORT_SHA}"
+          VERSION_NAME="${BASE_VERSION}-${TAG}"
+          # Monotonic int32 versionCode (e.g. 261229005) always > stock 4 and increasing every run
+          VERSION_CODE="$(( 10#${YYMMDD} * 1000 + (GITHUB_RUN_NUMBER % 1000) ))"
           APK_NAME="AstroDX-${BASE_VERSION}-narika-custom-${TAG}.apk"
           echo "date_utc=${DATE_UTC}" >> "$GITHUB_OUTPUT"
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Computed versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}"
 
       - name: Download Upstream Base APK
         shell: bash
@@ -130,9 +137,11 @@ jobs:
             --base-apk "${RUNNER_TEMP}/base.apk" \
             --out-apk "${RUNNER_TEMP}/out/${{ steps.meta.outputs.apk_name }}" \
             --package-name "${TARGET_PACKAGE}" \
+            --version-name "${{ steps.meta.outputs.version_name }}" \
+            --version-code "${{ steps.meta.outputs.version_code }}" \
             --build-dir "${RUNNER_TEMP}/plugin-build"
 
-      - name: Verify Package Name & Generate SHA256
+      - name: Verify Package Name, Version & Generate SHA256
         shell: bash
         run: |
           set -euo pipefail
@@ -141,6 +150,8 @@ jobs:
           BADGING="$("${AAPT2}" dump badging "${APK_PATH}")"
           echo "${BADGING}" | grep -E "package:|application-label:"
           echo "${BADGING}" | grep -q "package: name='${TARGET_PACKAGE}'"
+          echo "${BADGING}" | grep -q "versionCode='${{ steps.meta.outputs.version_code }}'"
+          echo "${BADGING}" | grep -q "versionName='${{ steps.meta.outputs.version_name }}'"
           (cd "${RUNNER_TEMP}/out" && sha256sum "${{ steps.meta.outputs.apk_name }}" > "${{ steps.meta.outputs.apk_name }}.sha256")
           cat "${RUNNER_TEMP}/out/${{ steps.meta.outputs.apk_name }}.sha256"
 
@@ -173,6 +184,7 @@ jobs:
           ## AstroDX Custom Nightly (\`${TAG}\`)
 
           - **Base Version**: \`v${BASE_VERSION}\`
+          - **App Version**: \`${{ steps.meta.outputs.version_name }}\` (\`versionCode: ${{ steps.meta.outputs.version_code }}\`)
           - **Package Name**: \`${TARGET_PACKAGE}\` (installs side-by-side with stock AstroDX)
           - **Commit**: \`${GITHUB_SHA}\`
           - **SHA-256**: \`${SHA_VAL}\`

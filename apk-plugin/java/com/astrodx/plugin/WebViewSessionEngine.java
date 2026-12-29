@@ -500,7 +500,7 @@ public final class WebViewSessionEngine {
                     sDialogWebSlot.addView(wv);
 
                     if (!sVerifyDialog.isShowing()) {
-                        sVerifyDialog.show();
+                        ImmersiveUiHelper.showImmersive(sVerifyDialog, true);
                     }
                     wv.onResume();
                     wv.requestFocus();
@@ -543,9 +543,9 @@ public final class WebViewSessionEngine {
         Dialog dlg = new Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
         dlg.setOwnerActivity(act);
         dlg.setCancelable(true);
+        ImmersiveUiHelper.prepareImmersiveWindow(dlg);
         Window w = dlg.getWindow();
         if (w != null) {
-            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
 
@@ -554,6 +554,7 @@ public final class WebViewSessionEngine {
         root.setBackgroundColor(Color.parseColor("#0D111A"));
         root.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        ImmersiveUiHelper.applySafeAreaPadding(root, 0, 0, 0, 0);
 
         LinearLayout bar = new LinearLayout(act);
         bar.setOrientation(LinearLayout.HORIZONTAL);

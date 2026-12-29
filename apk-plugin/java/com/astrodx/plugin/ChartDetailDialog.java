@@ -145,17 +145,14 @@ public final class ChartDetailDialog {
         final Dialog dlg = new Dialog(act, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
         dlg.setOwnerActivity(act);
         dlg.setCancelable(true);
-        Window win = dlg.getWindow();
-        if (win != null) {
-            win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        }
+        ImmersiveUiHelper.prepareImmersiveWindow(dlg);
 
-        // Dimmed backdrop
+        // Dimmed backdrop with safe-area padding for cutouts & navigation/gesture bars
         LinearLayout backdrop = new LinearLayout(act);
         backdrop.setOrientation(LinearLayout.VERTICAL);
         backdrop.setGravity(Gravity.CENTER);
         backdrop.setBackgroundColor(Color.parseColor("#B8050810"));
-        backdrop.setPadding(dp(act, 28), dp(act, 18), dp(act, 28), dp(act, 18));
+        ImmersiveUiHelper.applySafeAreaPadding(backdrop, 26, 18, 26, 22);
 
         // Main card
         LinearLayout card = new LinearLayout(act);
@@ -447,7 +444,7 @@ public final class ChartDetailDialog {
             }
         });
 
-        dlg.show();
+        ImmersiveUiHelper.showImmersive(dlg, false);
 
         // Async load cover art + extended remote metadata
         EXEC.execute(new Runnable() {

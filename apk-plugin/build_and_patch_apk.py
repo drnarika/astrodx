@@ -152,8 +152,60 @@ def _decode_utf16_len(buf: bytes, pos: int):
     return u0, pos + 2
 
 
-def patch_axml_package_name(axml: bytes, orig_pkg: str, target_pkg: str) -> bytes:
-    if not target_pkg or target_pkg == orig_pkg:
+def _find_manifest_version_indices(tail: bytes):
+    """
+    Scans the AXML chunks after the string pool to locate:
+      - the string pool index of android:versionName's current value (if any)
+      - the byte offset inside `tail` of android:versionCode's typedValue.data (uint32)
+    """
+    res_ids = []
+    ver_code_attr_name_idx = -1
+    ver_name_attr_name_idx = -1
+    ver_name_val_str_idx = -1
+    ver_code_data_off = -1
+
+    pos = 0
+    while pos + 8 <= len(tail):
+        ctype, chdr, csz = struct.unpack_from("<HHI", tail, pos)
+        if csz < 8 or pos + csz > len(tail):
+            break
+        if ctype == 0x0180:  # RES_XML_RESOURCE_MAP_TYPE
+            cnt = (csz - chdr) // 4
+            res_ids = list(struct.unpack_from(f"<{cnt}I", tail, pos + chdr))
+            for idx, rid in enumerate(res_ids):
+                if rid == 0x0101021B:  # android:versionCode
+                    ver_code_attr_name_idx = idx
+                elif rid == 0x0101021C:  # android:versionName
+                    ver_name_attr_name_idx = idx
+        elif ctype == 0x0102 and csz >= 36:  # RES_XML_START_ELEMENT_TYPE
+            # Header is 16 bytes, attrExt starts at pos + 16
+            attr_start, attr_size, attr_cnt = struct.unpack_from("<HHH", tail, pos + 16 + 8)
+            base_attrs = pos + 16 + attr_start
+            for i in range(attr_cnt):
+                aoff = base_attrs + i * attr_size
+                if aoff + 20 > pos + csz:
+                    break
+                _, name_idx, raw_val, _, _, data_type, data_val = struct.unpack_from("<iiiHBBi", tail, aoff)
+                if name_idx == ver_code_attr_name_idx and data_type in (0x10, 0x11):  # TYPE_INT_DEC / HEX
+                    ver_code_data_off = aoff + 16
+                elif name_idx == ver_name_attr_name_idx and data_type == 0x03:  # TYPE_STRING
+                    ver_name_val_str_idx = data_val
+            break  # Only inspect the root <manifest> start element
+        pos += csz
+    return ver_name_val_str_idx, ver_code_data_off
+
+
+def patch_axml_manifest(
+    axml: bytes,
+    orig_pkg: str,
+    target_pkg: str,
+    target_version_name: str = "",
+    target_version_code: int = 0,
+) -> bytes:
+    need_pkg = bool(target_pkg and target_pkg != orig_pkg)
+    need_vname = bool(target_version_name)
+    need_vcode = bool(target_version_code and target_version_code > 0)
+    if not (need_pkg or need_vname or need_vcode):
         return axml
 
     root_type, root_hdr_sz, root_size = struct.unpack_from("<HHI", axml, 0)
@@ -184,23 +236,41 @@ def patch_axml_package_name(axml: bytes, orig_pkg: str, target_pkg: str) -> byte
             s = axml[p : p + char_len * 2].decode("utf-16-le")
         strings.append(s)
 
-    orig_fp = f"com.keiwando.nativefileso.{orig_pkg}.fileprovider"
-    new_fp = f"com.keiwando.nativefileso.{target_pkg}.fileprovider"
+    tail = bytearray(axml[sp_off + sp_size :])
+    ver_name_val_idx, ver_code_data_off = _find_manifest_version_indices(bytes(tail))
 
     replaced = 0
-    for i, s in enumerate(strings):
-        if s == orig_pkg:
-            strings[i] = target_pkg
-            replaced += 1
-        elif s == orig_fp:
-            strings[i] = new_fp
-            replaced += 1
-        elif orig_pkg in s:
-            strings[i] = s.replace(orig_pkg, target_pkg)
-            replaced += 1
+    if need_pkg:
+        orig_fp = f"com.keiwando.nativefileso.{orig_pkg}.fileprovider"
+        new_fp = f"com.keiwando.nativefileso.{target_pkg}.fileprovider"
+        for i, s in enumerate(strings):
+            if s == orig_pkg:
+                strings[i] = target_pkg
+                replaced += 1
+            elif s == orig_fp:
+                strings[i] = new_fp
+                replaced += 1
+            elif orig_pkg in s:
+                strings[i] = s.replace(orig_pkg, target_pkg)
+                replaced += 1
+        if replaced == 0:
+            raise RuntimeError(f"Package string '{orig_pkg}' not found in AndroidManifest.xml string pool!")
 
-    if replaced == 0:
-        raise RuntimeError(f"Package string '{orig_pkg}' not found in AndroidManifest.xml string pool!")
+    if need_vname:
+        if 0 <= ver_name_val_idx < len(strings):
+            old_vn = strings[ver_name_val_idx]
+            strings[ver_name_val_idx] = target_version_name
+            print(f"[OK] Patched AndroidManifest.xml versionName: {old_vn!r} -> {target_version_name!r}")
+        else:
+            raise RuntimeError("Could not locate android:versionName string index in AndroidManifest.xml!")
+
+    if need_vcode:
+        if ver_code_data_off >= 0:
+            old_vc = struct.unpack_from("<I", tail, ver_code_data_off)[0]
+            struct.pack_into("<I", tail, ver_code_data_off, target_version_code)
+            print(f"[OK] Patched AndroidManifest.xml versionCode: {old_vc} -> {target_version_code}")
+        else:
+            raise RuntimeError("Could not locate android:versionCode attribute in AndroidManifest.xml!")
 
     # Rebuild string data blob
     new_offsets = []
@@ -237,13 +307,13 @@ def patch_axml_package_name(axml: bytes, orig_pkg: str, target_pkg: str) -> byte
     new_sp.extend(str_blob)
     new_sp.extend(style_data)
 
-    tail = axml[sp_off + sp_size :]
     new_root_size = root_hdr_sz + len(new_sp) + len(tail)
     out = bytearray()
     out.extend(struct.pack("<HHI", root_type, root_hdr_sz, new_root_size))
     out.extend(new_sp)
     out.extend(tail)
-    print(f"[OK] Patched AndroidManifest.xml package -> {target_pkg} ({replaced} string pool entries updated)")
+    if need_pkg:
+        print(f"[OK] Patched AndroidManifest.xml package -> {target_pkg} ({replaced} string pool entries updated)")
     return bytes(out)
 
 
@@ -374,6 +444,8 @@ def patch_align_sign(
     build_dir: str,
     out_apk: str,
     target_pkg: str,
+    target_version_name: str,
+    target_version_code: int,
     ks_path: str,
     alias: str,
     store_pass: str,
@@ -394,8 +466,14 @@ def patch_align_sign(
 
             data = zin.read(name)
 
-            if name == "AndroidManifest.xml" and target_pkg and target_pkg != ORIG_PKG:
-                data = patch_axml_package_name(data, ORIG_PKG, target_pkg)
+            if name == "AndroidManifest.xml":
+                data = patch_axml_manifest(
+                    data,
+                    orig_pkg=ORIG_PKG,
+                    target_pkg=target_pkg,
+                    target_version_name=target_version_name,
+                    target_version_code=target_version_code,
+                )
             elif name == "resources.arsc" and target_pkg and target_pkg != ORIG_PKG:
                 data = patch_resources_arsc_package_name(data, ORIG_PKG, target_pkg)
 
@@ -449,6 +527,8 @@ def main():
     parser.add_argument("--base-apk", default=os.environ.get("BASE_APK", default_base))
     parser.add_argument("--out-apk", default=os.environ.get("OUT_APK", os.path.join(ROOT, "out", "AstroDX-2.2.0.0023-narika-custom-signed.apk")))
     parser.add_argument("--package-name", default=os.environ.get("TARGET_PACKAGE", DEFAULT_TARGET_PKG))
+    parser.add_argument("--version-name", default=os.environ.get("TARGET_VERSION_NAME", ""))
+    parser.add_argument("--version-code", type=int, default=int(os.environ.get("TARGET_VERSION_CODE", "0") or "0"))
     parser.add_argument("--build-dir", default=os.path.join(ROOT, "build"))
     parser.add_argument("--keystore", default=os.environ.get("KEYSTORE_PATH", os.path.join(ROOT, "build", "debug.jks")))
     parser.add_argument("--key-alias", default=os.environ.get("KEY_ALIAS", "astrodxcustom"))
@@ -475,6 +555,8 @@ def main():
         build_dir=args.build_dir,
         out_apk=args.out_apk,
         target_pkg=args.package_name,
+        target_version_name=args.version_name,
+        target_version_code=args.version_code,
         ks_path=args.keystore,
         alias=args.key_alias,
         store_pass=args.store_pass,
